@@ -1,0 +1,14 @@
+/target/
+/installer/target/
+*.pdb
+*.log
+*.bak
+*.tmp
+config.toml
+usage_stats.json
+.env
+.env.*
+*.key
+*.pem
+.DS_Store
+Thumbs.db
