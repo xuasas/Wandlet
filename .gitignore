@@ -1,5 +1,6 @@
 /target/
 /installer/target/
+/dist/
 *.pdb
 *.log
 *.bak
