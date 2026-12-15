@@ -1,6 +1,7 @@
 /target/
 /installer/target/
 /dist/
+code_artifact.md
 *.pdb
 *.log
 *.bak
