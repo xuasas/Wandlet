@@ -162,6 +162,7 @@ impl WandWindow {
             }
             self.visible = false;
         }
+        self.last_rect = PixelRect::default();
     }
 
     pub fn is_visible(&self) -> bool {

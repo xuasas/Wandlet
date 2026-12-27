@@ -6,7 +6,6 @@ rust-version = "1.85"
 description = "Ultra-lightweight Windows desktop Prompt Optimizer"
 
 [dependencies]
-anyhow = "1"
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "charset", "system-proxy"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -21,6 +20,7 @@ windows = { version = "0.101", features = [
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Security",
+    "Win32_Security_Cryptography",
     "Win32_System_Com",
     "Win32_System_Console",
     "Win32_System_DataExchange",

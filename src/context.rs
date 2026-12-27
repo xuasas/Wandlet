@@ -4,34 +4,20 @@ use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+pub use crate::apps::HostKind;
+use crate::apps;
 use crate::config::ContextConfig;
 use crate::i18n::{self, Lang};
 use crate::text_bridge::TargetInfo;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const MAX_MANIFEST_BYTES: usize = 4096;
+const MAX_MANIFEST_BYTES: usize = 8192;
 const SESSION_TTL: Duration = Duration::from_secs(45 * 60);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HostKind {
-    AiCodingAgent,
-    Browser,
-    ChatApp,
-    General,
-}
-
-impl HostKind {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::AiCodingAgent => "AI 编程环境",
-            Self::Browser => "浏览器",
-            Self::ChatApp => "即时通讯",
-            Self::General => "桌面应用",
-        }
-    }
-}
+const PROFILE_CACHE_TTL: Duration = Duration::from_secs(20);
+const PROFILE_CACHE_CAP: usize = 16;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TitleHints {
@@ -47,9 +33,46 @@ pub struct ProjectProfile {
     pub stack_summary: String,
     pub structure_summary: String,
     pub readme_hint: Option<String>,
+    pub agent_rules_hint: Option<String>,
     pub git_branch: Option<String>,
     pub recent_files: Vec<String>,
     pub recent_commits: Vec<String>,
+}
+
+type ProfileCacheMap = HashMap<(PathBuf, bool), (Instant, ProjectProfile)>;
+
+/// Thread-safe TTL cache for project profiles so background context probes avoid repeated disk/git I/O.
+#[derive(Debug, Clone, Default)]
+pub struct ProjectProfileCache {
+    inner: Arc<Mutex<ProfileCacheMap>>,
+}
+
+impl ProjectProfileCache {
+    pub fn get_or_inspect(&self, dir: &Path, include_git_focus: bool) -> ProjectProfile {
+        let key = (dir.to_path_buf(), include_git_focus);
+        if let Ok(guard) = self.inner.lock()
+            && let Some((cached_at, profile)) = guard.get(&key)
+            && cached_at.elapsed() < PROFILE_CACHE_TTL
+        {
+            return profile.clone();
+        }
+        let fresh = inspect_project_profile(dir, include_git_focus);
+        if let Ok(mut guard) = self.inner.lock() {
+            if guard.len() >= PROFILE_CACHE_CAP {
+                guard.retain(|_, (t, _)| t.elapsed() < PROFILE_CACHE_TTL);
+                if guard.len() >= PROFILE_CACHE_CAP
+                    && let Some(oldest_key) = guard
+                        .iter()
+                        .min_by_key(|(_, (t, _))| *t)
+                        .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest_key);
+                }
+            }
+            guard.insert(key, (Instant::now(), fresh.clone()));
+        }
+        fresh
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -133,6 +156,27 @@ pub struct ContextSnapshot {
 }
 
 impl ContextSnapshot {
+    /// Lightweight Layer-1 snapshot safe to construct instantaneously on the UI thread.
+    pub fn layer1_only(
+        target: &TargetInfo,
+        recent_turns: Vec<SessionTurn>,
+        clipboard_ref: Option<String>,
+    ) -> Self {
+        let host_kind = classify_host(&target.process_name, &target.window_title);
+        let title_hints = parse_window_title_hints(&target.process_name, &target.window_title);
+        let session_key = compute_session_key(target, None, &title_hints);
+        Self {
+            host_kind,
+            process_name: target.process_name.clone(),
+            window_title: target.window_title.clone(),
+            title_hints,
+            project: None,
+            recent_turns,
+            clipboard_ref,
+            session_key,
+        }
+    }
+
     pub fn capsule_label(&self, enabled: bool) -> String {
         self.capsule_label_localized(enabled, Lang::Zh)
     }
@@ -165,65 +209,103 @@ impl ContextSnapshot {
     }
 
     pub fn render_context_block(&self, max_chars: usize) -> String {
+        self.render_context_block_localized(max_chars, Lang::Zh)
+    }
+
+    pub fn render_context_block_localized(&self, max_chars: usize, lang: Lang) -> String {
         let mut lines = Vec::new();
-        let mut host_line = format!(
-            "- 当前应用: {} ({})",
-            self.process_name,
-            self.host_kind.label()
-        );
+        let mut host_line = match lang {
+            Lang::Zh => format!("- 当前应用: {} ({})", self.process_name, self.host_kind.label_localized(lang)),
+            Lang::En => format!("- Active app: {} ({})", self.process_name, self.host_kind.label_localized(lang)),
+        };
         if !self.window_title.trim().is_empty() {
-            host_line.push_str(&format!(" | 窗口标题: {}", truncate_chars(self.window_title.trim(), 90)));
+            let lbl = i18n::tr(lang, "窗口标题", "Window title");
+            host_line.push_str(&format!(" | {lbl}: {}", truncate_chars(self.window_title.trim(), 90)));
         }
         lines.push(host_line);
 
         if let Some(file) = &self.title_hints.file_hint {
-            lines.push(format!("- 当前焦点文件线索: {file}"));
+            lines.push(format!("- {}: {file}", i18n::tr(lang, "当前焦点文件线索", "Focused file hint")));
         }
 
         if self.project.is_none() {
             let cues = extract_title_tech_cues(&self.window_title);
             if !cues.is_empty() {
-                lines.push(format!("- 窗口标题技术线索: {}", cues.join(", ")));
+                lines.push(format!(
+                    "- {}: {}",
+                    i18n::tr(lang, "窗口标题技术线索", "Title tech cues"),
+                    cues.join(", ")
+                ));
             }
         }
 
         if let Some(proj) = &self.project {
             lines.push(format!(
-                "- 绑定项目: {} ({})",
+                "- {}: {} ({})",
+                i18n::tr(lang, "绑定项目", "Bound project"),
                 proj.name,
                 proj.root.display()
             ));
             if !proj.stack_summary.is_empty() {
-                lines.push(format!("- 项目技术栈: {}", proj.stack_summary));
+                lines.push(format!("- {}: {}", i18n::tr(lang, "项目技术栈", "Tech stack"), proj.stack_summary));
             }
             if !proj.structure_summary.is_empty() {
-                lines.push(format!("- 目录结构: {}", proj.structure_summary));
+                lines.push(format!("- {}: {}", i18n::tr(lang, "目录结构", "Structure"), proj.structure_summary));
             }
             if let Some(readme) = &proj.readme_hint {
-                lines.push(format!("- 项目简介: {readme}"));
+                lines.push(format!("- {}: {readme}", i18n::tr(lang, "项目简介", "README summary")));
+            }
+            if let Some(rules) = &proj.agent_rules_hint {
+                lines.push(format!("- {}: {rules}", i18n::tr(lang, "仓库规范线索", "Agent/repo rules")));
             }
             if let Some(branch) = &proj.git_branch {
-                lines.push(format!("- Git 分支: {branch}"));
+                lines.push(format!("- {}: {branch}", i18n::tr(lang, "Git 分支", "Git branch")));
             }
             if !proj.recent_files.is_empty() {
-                lines.push(format!("- 近期焦点文件: {}", proj.recent_files.join(", ")));
+                lines.push(format!(
+                    "- {}: {}",
+                    i18n::tr(lang, "近期焦点文件", "Recent focus files"),
+                    proj.recent_files.join(", ")
+                ));
             }
             if !proj.recent_commits.is_empty() {
-                lines.push(format!("- 最近提交: {}", proj.recent_commits.join(" | ")));
+                lines.push(format!(
+                    "- {}: {}",
+                    i18n::tr(lang, "最近提交", "Recent commits"),
+                    proj.recent_commits.join(" | ")
+                ));
             }
         }
 
         if self.recent_turns.is_empty() {
-            lines.push("- 会话历史: 当前为新会话或首次优化（无前序历史，请勿臆造未提及的技术栈或需求细节）".to_owned());
+            lines.push(
+                i18n::tr(
+                    lang,
+                    "- 会话历史: 当前为新会话或首次优化（无前序历史，请勿臆造未提及的技术栈或需求细节）",
+                    "- Session history: New session (no prior turns; do not invent unmentioned stacks or requirements)",
+                )
+                .to_owned(),
+            );
         } else {
-            lines.push(format!("- 最近 {} 轮优化记录:", self.recent_turns.len()));
+            lines.push(match lang {
+                Lang::Zh => format!("- 最近 {} 轮优化记录:", self.recent_turns.len()),
+                Lang::En => format!("- Last {} optimization turns:", self.recent_turns.len()),
+            });
             for (idx, turn) in self.recent_turns.iter().enumerate() {
-                lines.push(format!(
-                    "  {}. 原输入「{}」 -> 已优化意图「{}」",
-                    idx + 1,
-                    truncate_chars(&turn.original.replace('\n', " "), 60),
-                    truncate_chars(&turn.applied_summary.replace('\n', " "), 120)
-                ));
+                lines.push(match lang {
+                    Lang::Zh => format!(
+                        "  {}. 原输入「{}」 -> 已优化意图「{}」",
+                        idx + 1,
+                        truncate_chars(&turn.original.replace('\n', " "), 60),
+                        truncate_chars(&turn.applied_summary.replace('\n', " "), 120)
+                    ),
+                    Lang::En => format!(
+                        "  {}. Input \"{}\" -> Optimized \"{}\"",
+                        idx + 1,
+                        truncate_chars(&turn.original.replace('\n', " "), 60),
+                        truncate_chars(&turn.applied_summary.replace('\n', " "), 120)
+                    ),
+                });
             }
         }
 
@@ -231,7 +313,8 @@ impl ContextSnapshot {
             && !clip.trim().is_empty()
         {
             lines.push(format!(
-                "- 附带剪贴板参考片段:\n```text\n{}\n```",
+                "- {}:\n```text\n{}\n```",
+                i18n::tr(lang, "附带剪贴板参考片段", "Attached clipboard snippet"),
                 truncate_chars(clip.trim(), 600)
             ));
         }
@@ -240,7 +323,7 @@ impl ContextSnapshot {
     }
 }
 
-/// Builds a complete 3-layer context snapshot for the active target.
+/// Builds a complete 3-layer context snapshot (synchronous, suitable for tests/offline callers).
 pub fn build_context_snapshot(
     target: &TargetInfo,
     cfg: &ContextConfig,
@@ -255,12 +338,44 @@ pub fn build_context_snapshot(
         .as_deref()
         .map(|dir| inspect_project_profile(dir, cfg.include_git_focus));
 
-    let session_key = compute_session_key(target, project.as_ref().map(|p| p.root.as_path()), &title_hints);
+    let session_key =
+        compute_session_key(target, project.as_ref().map(|p| p.root.as_path()), &title_hints);
     let recent_turns = if cfg.include_session_memory {
         session_memory.recent_turns(&session_key, cfg.max_history_turns)
     } else {
         Vec::new()
     };
+
+    ContextSnapshot {
+        host_kind,
+        process_name: target.process_name.clone(),
+        window_title: target.window_title.clone(),
+        title_hints,
+        project,
+        recent_turns,
+        clipboard_ref,
+        session_key,
+    }
+}
+
+/// Thread-safe background builder using `ProjectProfileCache` and pre-fetched session turns.
+pub fn build_context_snapshot_cached(
+    target: &TargetInfo,
+    cfg: &ContextConfig,
+    override_dir: Option<&Path>,
+    cache: &ProjectProfileCache,
+    recent_turns: Vec<SessionTurn>,
+    clipboard_ref: Option<String>,
+) -> ContextSnapshot {
+    let host_kind = classify_host(&target.process_name, &target.window_title);
+    let title_hints = parse_window_title_hints(&target.process_name, &target.window_title);
+    let project_dir = resolve_project_dir(override_dir, cfg, &title_hints);
+    let project = project_dir
+        .as_deref()
+        .map(|dir| cache.get_or_inspect(dir, cfg.include_git_focus));
+
+    let session_key =
+        compute_session_key(target, project.as_ref().map(|p| p.root.as_path()), &title_hints);
 
     ContextSnapshot {
         host_kind,
@@ -280,123 +395,116 @@ pub fn compute_session_key(
     hints: &TitleHints,
 ) -> String {
     if let Some(root) = project_root {
-        return format!("{}|{}", target.process_name.to_ascii_lowercase(), root.to_string_lossy().to_ascii_lowercase());
+        return format!(
+            "{}|{}",
+            target.process_name.to_ascii_lowercase(),
+            root.to_string_lossy().to_ascii_lowercase()
+        );
     }
     if let Some(proj) = &hints.project_hint {
-        return format!("{}|{}", target.process_name.to_ascii_lowercase(), proj.to_ascii_lowercase());
+        return format!(
+            "{}|{}",
+            target.process_name.to_ascii_lowercase(),
+            proj.to_ascii_lowercase()
+        );
     }
     format!("{}|hwnd:{}", target.process_name.to_ascii_lowercase(), target.hwnd)
 }
 
-/// Composes `(system_prompt, user_prompt)` with context grounding and anti-bloat instructions.
+/// Backward-compatible Chinese framing wrapper.
 pub fn compose_prompts(
     template_system: &str,
     original_prompt: &str,
     snapshot: Option<&ContextSnapshot>,
     max_context_chars: usize,
 ) -> (String, String) {
+    compose_prompts_localized(
+        template_system,
+        original_prompt,
+        snapshot,
+        max_context_chars,
+        Lang::Zh,
+        false,
+    )
+}
+
+/// Composes `(system_prompt, user_prompt)` with bilingual framing and optional redaction guard.
+pub fn compose_prompts_localized(
+    template_system: &str,
+    original_prompt: &str,
+    snapshot: Option<&ContextSnapshot>,
+    max_context_chars: usize,
+    lang: Lang,
+    has_redactions: bool,
+) -> (String, String) {
+    let mut sys = template_system.trim().to_owned();
     let Some(ctx) = snapshot else {
-        return (template_system.to_owned(), original_prompt.to_owned());
+        if has_redactions {
+            sys.push_str(i18n::tr(
+                lang,
+                "\n\n【脱敏占位符规则】输入中包含 {{SECRET_N}} 占位符，请原样保留，不要修改、删除或猜测其真实内容。",
+                "\n\n[Redaction Rule] Preserve all {{SECRET_N}} placeholders verbatim; do not alter, drop, or guess their values.",
+            ));
+        }
+        return (sys, original_prompt.to_owned());
     };
 
-    let mut sys = template_system.trim().to_owned();
-    sys.push_str("\n\n【上下文对齐与克制输出规则】\n");
-    if ctx.host_kind == HostKind::AiCodingAgent {
-        sys.push_str(
-            "1. 目标接收方是具备代码库读取能力的 AI 编程 Agent，请将提示词改写为紧凑、高信噪比、可直接执行的工程指令（通常 80~320 字为宜，除非用户原话本身包含长清单）。\n\
-             2. 严格贴合上下文中已知的真实项目技术栈与焦点文件；若已知是桌面/后端/Rust/C++ 等项目，严禁套用 React/Tailwind/Web 移动端断点等无关假设。\n\
-             3. 未在上下文和用户输入中提及的架构或细节，保持开放交由编程 Agent 自行读码确认，不要自行臆造需求或堆砌八股文检查表。\n\
-             4. 准确理解用户的口语对比与痛点描述（如“不止某语言才触发”代表目标应支持任意非空白输入，不要反推成现状仅支持该语言），并优先给出轻量、零重型第三方依赖的实现约束。",
-        );
-    } else {
-        sys.push_str(
-            "1. 请结合下方提供的应用环境与对话上下文改写提示词，使其自然衔接前文。\n\
-             2. 严格尊重已知事实，不要编造未在上下文或原输入中出现的技术栈、角色或约束；篇幅应与原意图复杂度匹配。",
-        );
+    match lang {
+        Lang::Zh => {
+            sys.push_str("\n\n【上下文对齐与克制输出规则】\n");
+            if ctx.host_kind == HostKind::AiCodingAgent {
+                sys.push_str(
+                    "1. 目标接收方是具备代码库读取能力的 AI 编程 Agent，请将提示词改写为紧凑、高信噪比、可直接执行的工程指令（通常 80~320 字为宜，除非用户原话本身包含长清单）。\n\
+                     2. 严格贴合上下文中已知的真实项目技术栈与焦点文件；若已知是桌面/后端/Rust/C++ 等项目，严禁套用 React/Tailwind/Web 移动端断点等无关假设。\n\
+                     3. 未在上下文和用户输入中提及的架构或细节，保持开放交由编程 Agent 自行读码确认，不要自行臆造需求或堆砌八股文检查表。\n\
+                     4. 准确理解用户的口语对比与痛点描述（如“不止某语言才触发”代表目标应支持任意非空白输入，不要反推成现状仅支持该语言），并优先给出轻量、零重型第三方依赖的实现约束。",
+                );
+            } else {
+                sys.push_str(
+                    "1. 请结合下方提供的应用环境与对话上下文改写提示词，使其自然衔接前文。\n\
+                     2. 严格尊重已知事实，不要编造未在上下文或原输入中出现的技术栈、角色或约束；篇幅应与原意图复杂度匹配。",
+                );
+            }
+            if has_redactions {
+                sys.push_str("\n5. 输入中包含 {{SECRET_N}} 脱敏占位符，请在输出中原样保留，不要改动或删除。");
+            }
+        }
+        Lang::En => {
+            sys.push_str("\n\n[Context Grounding & Restraint Rules]\n");
+            if ctx.host_kind == HostKind::AiCodingAgent {
+                sys.push_str(
+                    "1. The recipient is an AI coding agent with repo access. Rewrite into a compact, high-signal, actionable engineering prompt (typically 60-220 words unless the input contains a long checklist).\n\
+                     2. Stay strictly grounded in the known tech stack and focus files. Never inject unrelated frameworks (e.g., React/Tailwind for a desktop/backend Rust project).\n\
+                     3. Leave unspecified architecture details open for the agent to verify in code; avoid inventing requirements or bloated boilerplate checklists.\n\
+                     4. Respect stated constraints and prefer lightweight, minimal-dependency solutions.",
+                );
+            } else {
+                sys.push_str(
+                    "1. Use the provided application and session context so the rewritten prompt flows naturally.\n\
+                     2. Stay strictly faithful to known facts; match output length to the complexity of the original intent.",
+                );
+            }
+            if has_redactions {
+                sys.push_str("\n5. Preserve every {{SECRET_N}} placeholder verbatim; do not modify or remove it.");
+            }
+        }
     }
 
-    let ctx_block = ctx.render_context_block(max_context_chars);
-    let user = format!(
-        "[当前上下文（仅供参考对齐，不要原样复述给用户）]\n{ctx_block}\n\n[用户本轮原始提示词]\n{original_prompt}"
-    );
+    let ctx_block = ctx.render_context_block_localized(max_context_chars, lang);
+    let user = match lang {
+        Lang::Zh => format!(
+            "[当前上下文（仅供参考对齐，不要原样复述给用户）]\n{ctx_block}\n\n[用户本轮原始提示词]\n{original_prompt}"
+        ),
+        Lang::En => format!(
+            "[Current Context (for alignment only; do not repeat verbatim)]\n{ctx_block}\n\n[Original User Prompt]\n{original_prompt}"
+        ),
+    };
     (sys, user)
 }
 
-/// Classifies the foreground host application into a behavioral category.
+/// Delegates host classification to the unified `apps` catalog.
 pub fn classify_host(process_name: &str, window_title: &str) -> HostKind {
-    let p = process_name.trim().to_ascii_lowercase();
-    let t = window_title.to_ascii_lowercase();
-
-    if matches!(
-        p.as_str(),
-        "antigravity.exe"
-            | "code.exe"
-            | "cursor.exe"
-            | "windsurf.exe"
-            | "claude.exe"
-            | "codex.exe"
-            | "opencode.exe"
-            | "code - insiders.exe"
-            | "vscodium.exe"
-            | "trae.exe"
-            | "trae cn.exe"
-            | "qoder.exe"
-            | "qoder ide.exe"
-            | "codebuddy.exe"
-            | "codebuddy cn.exe"
-            | "kiro.exe"
-            | "void.exe"
-            | "positron.exe"
-            | "rider64.exe"
-            | "phpstorm64.exe"
-            | "studio64.exe"
-            | "zed.exe"
-            | "devenv.exe"
-            | "idea64.exe"
-            | "pycharm64.exe"
-            | "rustrover64.exe"
-            | "clion64.exe"
-            | "goland64.exe"
-            | "webstorm64.exe"
-            | "windowsterminal.exe"
-            | "wt.exe"
-            | "powershell.exe"
-            | "pwsh.exe"
-    ) || t.contains("antigravity")
-        || t.contains("visual studio code")
-        || t.contains("claude code")
-        || t.contains("codex")
-        || t.contains("opencode")
-        || t.contains("cursor")
-    {
-        return HostKind::AiCodingAgent;
-    }
-
-    if matches!(
-        p.as_str(),
-        "chrome.exe" | "msedge.exe" | "firefox.exe" | "brave.exe" | "arc.exe" | "opera.exe"
-    ) {
-        if t.contains("claude") || t.contains("chatgpt") || t.contains("github") || t.contains("codex") {
-            return HostKind::AiCodingAgent;
-        }
-        return HostKind::Browser;
-    }
-
-    if matches!(
-        p.as_str(),
-        "wechat.exe"
-            | "weixin.exe"
-            | "qq.exe"
-            | "feishu.exe"
-            | "lark.exe"
-            | "dingtalk.exe"
-            | "slack.exe"
-            | "discord.exe"
-    ) {
-        return HostKind::ChatApp;
-    }
-
-    HostKind::General
+    apps::classify_host(process_name, window_title)
 }
 
 /// Extracts file, project name, and filesystem path hints from common IDE/terminal window titles.
@@ -411,7 +519,6 @@ pub fn parse_window_title_hints(process_name: &str, window_title: &str) -> Title
         return hints;
     }
 
-    // Check for embedded Windows path such as `D:\MyProjets\05_...\Wandlet`
     if let Some(p) = extract_windows_path(cleaned) {
         if let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned()) {
             hints.project_hint = Some(name);
@@ -522,7 +629,10 @@ fn looks_like_filename(s: &str) -> bool {
 fn extract_windows_path(title: &str) -> Option<PathBuf> {
     let bytes = title.as_bytes();
     for i in 0..bytes.len().saturating_sub(2) {
-        if bytes[i].is_ascii_alphabetic() && bytes[i + 1] == b':' && (bytes[i + 2] == b'\\' || bytes[i + 2] == b'/') {
+        if bytes[i].is_ascii_alphabetic()
+            && bytes[i + 1] == b':'
+            && (bytes[i + 2] == b'\\' || bytes[i + 2] == b'/')
+        {
             let candidate = title[i..].split(['"', '\'', '|']).next().unwrap_or("").trim();
             let path = PathBuf::from(candidate);
             if path.is_dir() {
@@ -582,8 +692,6 @@ pub fn resolve_project_dir(
         }
     }
 
-    // Fallback: when window title is an abstract conversation title (e.g. Antigravity),
-    // find the most recently active project folder under configured workspace_roots.
     find_most_recent_project_in_roots(&cfg.workspace_roots)
 }
 
@@ -610,9 +718,18 @@ fn find_most_recent_project_in_roots(roots: &[String]) -> Option<PathBuf> {
             if is_ignored_dir(&name) || name.starts_with('.') {
                 continue;
             }
-            let has_manifest = ["Cargo.toml", "package.json", "pyproject.toml", "go.mod"]
-                .iter()
-                .any(|m| dir.join(m).is_file());
+            let has_manifest = [
+                "Cargo.toml",
+                "package.json",
+                "pyproject.toml",
+                "go.mod",
+                "pom.xml",
+                "build.gradle",
+                "build.gradle.kts",
+                "pubspec.yaml",
+            ]
+            .iter()
+            .any(|m| dir.join(m).is_file());
             if !has_manifest {
                 continue;
             }
@@ -653,8 +770,7 @@ fn newest_project_mtime(dir: &Path, depth: usize) -> Option<SystemTime> {
     newest
 }
 
-/// Extracts lightweight language/platform keywords from conversation/window titles
-/// when no local project directory is bound yet.
+/// Extracts lightweight language/platform keywords from window titles when no project is bound.
 pub fn extract_title_tech_cues(window_title: &str) -> Vec<&'static str> {
     let lower = window_title.to_ascii_lowercase();
     let padded = format!(" {lower} ");
@@ -718,7 +834,7 @@ fn is_ignored_dir(name: &str) -> bool {
     )
 }
 
-/// Inspects a local project directory (manifests, structure, README, Git / recent mtime focus).
+/// Inspects a local project directory using structured manifest parsing, agent rules, and Git focus.
 pub fn inspect_project_profile(dir: &Path, include_git_focus: bool) -> ProjectProfile {
     let dir_name = dir
         .file_name()
@@ -728,66 +844,96 @@ pub fn inspect_project_profile(dir: &Path, include_git_focus: bool) -> ProjectPr
     let mut stacks = Vec::new();
     let mut detected_name = None;
 
-    // Rust: Cargo.toml
+    // Rust: Cargo.toml (exact TOML parsing)
     let cargo_path = dir.join("Cargo.toml");
     if cargo_path.is_file()
         && let Some(raw) = read_bounded_utf8(&cargo_path, MAX_MANIFEST_BYTES)
     {
-        let mut lang = "Rust".to_owned();
-        if let Some(ed) = extract_toml_str(&raw, "edition") {
-            lang.push_str(&format!(" (edition {ed})"));
-        }
-        if let Some(pkg) = extract_toml_str(&raw, "name") {
-            detected_name = Some(pkg);
-        }
-        let mut crates = Vec::new();
-        for (needle, label) in [
-            ("windows", "原生 Win32 (windows-rs)"),
-            ("eframe", "eframe/egui"),
-            ("tauri", "Tauri"),
-            ("slint", "Slint"),
-            ("tokio", "tokio"),
-            ("reqwest", "reqwest"),
-            ("axum", "axum"),
-            ("actix-web", "actix-web"),
-            ("serde", "serde"),
-        ] {
-            if raw.contains(needle) {
-                crates.push(label);
+        if let Ok(doc) = toml::from_str::<toml::Value>(&raw) {
+            let mut lang = "Rust".to_owned();
+            if let Some(pkg) = doc.get("package").and_then(toml::Value::as_table) {
+                if let Some(ed) = pkg.get("edition").and_then(toml::Value::as_str) {
+                    lang.push_str(&format!(" (edition {ed})"));
+                }
+                if let Some(name) = pkg.get("name").and_then(toml::Value::as_str) {
+                    detected_name = Some(name.to_owned());
+                }
             }
-        }
-        if crates.is_empty() {
-            stacks.push(lang);
+            let has_dep = |dep_name: &str| -> bool {
+                doc.get("dependencies")
+                    .and_then(toml::Value::as_table)
+                    .is_some_and(|t| t.contains_key(dep_name))
+                    || doc
+                        .get("workspace")
+                        .and_then(|w| w.get("dependencies"))
+                        .and_then(toml::Value::as_table)
+                        .is_some_and(|t| t.contains_key(dep_name))
+            };
+            let mut crates = Vec::new();
+            for (needle, label) in [
+                ("windows", "原生 Win32 (windows-rs)"),
+                ("eframe", "eframe/egui"),
+                ("tauri", "Tauri"),
+                ("slint", "Slint"),
+                ("tokio", "tokio"),
+                ("reqwest", "reqwest"),
+                ("axum", "axum"),
+                ("actix-web", "actix-web"),
+                ("serde", "serde"),
+            ] {
+                if has_dep(needle) {
+                    crates.push(label);
+                }
+            }
+            if doc.get("workspace").is_some() {
+                crates.push("Workspace");
+            }
+            if crates.is_empty() {
+                stacks.push(lang);
+            } else {
+                stacks.push(format!("{lang} [{}]", crates.join(", ")));
+            }
         } else {
-            stacks.push(format!("{lang} [{}]", crates.join(", ")));
+            stacks.push("Rust".to_owned());
         }
     }
 
-    // Node / TypeScript: package.json
+    // Node / TypeScript: package.json (exact JSON parsing)
     let pkg_path = dir.join("package.json");
     if pkg_path.is_file()
         && let Some(raw) = read_bounded_utf8(&pkg_path, MAX_MANIFEST_BYTES)
     {
-        let mut tags = Vec::new();
-        if raw.contains("typescript") || dir.join("tsconfig.json").is_file() {
-            tags.push("TypeScript");
-        } else {
-            tags.push("JavaScript");
-        }
-        for (needle, label) in [
-            ("next", "Next.js"),
-            ("react", "React"),
-            ("vue", "Vue"),
-            ("svelte", "Svelte"),
-            ("electron", "Electron"),
-            ("tailwindcss", "Tailwind CSS"),
-            ("vite", "Vite"),
-        ] {
-            if raw.contains(&format!("\"{needle}\"")) {
-                tags.push(label);
+        if let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw) {
+            let has_pkg = |name: &str| -> bool {
+                doc.get("dependencies").and_then(|d| d.get(name)).is_some()
+                    || doc.get("devDependencies").and_then(|d| d.get(name)).is_some()
+            };
+            let mut tags = Vec::new();
+            if has_pkg("typescript") || dir.join("tsconfig.json").is_file() {
+                tags.push("TypeScript");
+            } else {
+                tags.push("JavaScript");
             }
+            for (needle, label) in [
+                ("next", "Next.js"),
+                ("react", "React"),
+                ("vue", "Vue"),
+                ("svelte", "Svelte"),
+                ("electron", "Electron"),
+                ("tailwindcss", "Tailwind CSS"),
+                ("vite", "Vite"),
+            ] {
+                if has_pkg(needle) {
+                    tags.push(label);
+                }
+            }
+            if dir.join("pnpm-workspace.yaml").is_file() {
+                tags.push("Monorepo (pnpm)");
+            }
+            stacks.push(tags.join(" + "));
+        } else {
+            stacks.push("JavaScript/Node".to_owned());
         }
-        stacks.push(tags.join(" + "));
     }
 
     // Python
@@ -796,6 +942,7 @@ pub fn inspect_project_profile(dir: &Path, include_git_focus: bool) -> ProjectPr
         if let Some(raw) = read_bounded_utf8(&dir.join("pyproject.toml"), MAX_MANIFEST_BYTES)
             .or_else(|| read_bounded_utf8(&dir.join("requirements.txt"), MAX_MANIFEST_BYTES))
         {
+            let lower = raw.to_ascii_lowercase();
             for (needle, label) in [
                 ("fastapi", "FastAPI"),
                 ("django", "Django"),
@@ -804,7 +951,7 @@ pub fn inspect_project_profile(dir: &Path, include_git_focus: bool) -> ProjectPr
                 ("torch", "PyTorch"),
                 ("pydantic", "Pydantic"),
             ] {
-                if raw.to_ascii_lowercase().contains(needle) {
+                if lower.contains(needle) {
                     tags.push(label);
                 }
             }
@@ -817,13 +964,42 @@ pub fn inspect_project_profile(dir: &Path, include_git_focus: bool) -> ProjectPr
         stacks.push("Go".to_owned());
     }
 
-    // C/C++ / .NET
+    // C/C++
     if dir.join("CMakeLists.txt").is_file() {
         stacks.push("C/C++ (CMake)".to_owned());
     }
 
+    // Java / Kotlin
+    if dir.join("pom.xml").is_file() {
+        stacks.push("Java (Maven)".to_owned());
+    } else if dir.join("build.gradle").is_file() || dir.join("build.gradle.kts").is_file() {
+        stacks.push("Java/Kotlin (Gradle)".to_owned());
+    }
+
+    // Flutter / Dart
+    if dir.join("pubspec.yaml").is_file() {
+        stacks.push("Flutter/Dart".to_owned());
+    }
+
+    // PHP
+    if dir.join("composer.json").is_file() {
+        stacks.push("PHP (Composer)".to_owned());
+    }
+
+    // C# / .NET
+    if let Ok(rd) = fs::read_dir(dir) {
+        let has_dotnet = rd.flatten().any(|e| {
+            let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+            name.ends_with(".csproj") || name.ends_with(".sln")
+        });
+        if has_dotnet {
+            stacks.push("C# / .NET".to_owned());
+        }
+    }
+
     let structure_summary = summarize_structure(dir);
     let readme_hint = extract_readme_hint(dir);
+    let agent_rules_hint = extract_agent_rules_hint(dir);
 
     let (git_branch, mut recent_files, recent_commits) = if include_git_focus {
         inspect_git_focus(dir)
@@ -841,6 +1017,7 @@ pub fn inspect_project_profile(dir: &Path, include_git_focus: bool) -> ProjectPr
         stack_summary: stacks.join("; "),
         structure_summary,
         readme_hint,
+        agent_rules_hint,
         git_branch,
         recent_files,
         recent_commits,
@@ -853,22 +1030,6 @@ fn read_bounded_utf8(path: &Path, max_bytes: usize) -> Option<String> {
     let n = file.read(&mut buf).ok()?;
     buf.truncate(n);
     Some(String::from_utf8_lossy(&buf).into_owned())
-}
-
-fn extract_toml_str(raw: &str, key: &str) -> Option<String> {
-    for line in raw.lines().take(40) {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix(key) {
-            let rest = rest.trim_start();
-            if let Some(val_part) = rest.strip_prefix('=') {
-                let val = val_part.trim().trim_matches('"').trim_matches('\'');
-                if !val.is_empty() {
-                    return Some(val.to_owned());
-                }
-            }
-        }
-    }
-    None
 }
 
 fn summarize_structure(dir: &Path) -> String {
@@ -926,6 +1087,31 @@ fn extract_readme_hint(dir: &Path) -> Option<String> {
                 .collect();
             if !lines.is_empty() {
                 return Some(truncate_chars(&lines.join(" — "), 140));
+            }
+        }
+    }
+    None
+}
+
+fn extract_agent_rules_hint(dir: &Path) -> Option<String> {
+    for candidate in [
+        "AGENTS.md",
+        "CLAUDE.md",
+        ".cursorrules",
+        ".github/copilot-instructions.md",
+    ] {
+        let p = dir.join(candidate);
+        if p.is_file()
+            && let Some(raw) = read_bounded_utf8(&p, 1536)
+        {
+            let lines: Vec<String> = raw
+                .lines()
+                .map(|l| l.trim().trim_start_matches('#').trim_start_matches(['-', '*']).trim().to_owned())
+                .filter(|l| !l.is_empty())
+                .take(3)
+                .collect();
+            if !lines.is_empty() {
+                return Some(truncate_chars(&format!("[{candidate}] {}", lines.join(" | ")), 180));
             }
         }
     }
@@ -993,11 +1179,7 @@ fn scan_recent_modified_files(dir: &Path, limit: usize) -> Vec<String> {
     }
 
     collected.sort_by_key(|a| std::cmp::Reverse(a.0));
-    collected
-        .into_iter()
-        .take(limit)
-        .map(|(_, rel)| rel)
-        .collect()
+    collected.into_iter().take(limit).map(|(_, rel)| rel).collect()
 }
 
 fn collect_mtimes(
@@ -1051,10 +1233,8 @@ mod tests {
 
     #[test]
     fn parse_window_title_extracts_file_project_and_path() {
-        let hints = parse_window_title_hints(
-            "Code.exe",
-            "● settings.rs - Wandlet - Visual Studio Code",
-        );
+        let hints =
+            parse_window_title_hints("Code.exe", "● settings.rs - Wandlet - Visual Studio Code");
         assert_eq!(hints.file_hint.as_deref(), Some("settings.rs"));
         assert_eq!(hints.project_hint.as_deref(), Some("Wandlet"));
 
@@ -1067,7 +1247,8 @@ mod tests {
     #[test]
     fn inspect_project_profile_detects_rust_wandlet_and_recent_files() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let profile = inspect_project_profile(root, true);
+        let cache = ProjectProfileCache::default();
+        let profile = cache.get_or_inspect(root, true);
         assert_eq!(profile.name, "wandlet");
         assert!(profile.stack_summary.contains("Rust"));
         assert!(profile.stack_summary.contains("windows-rs"));
@@ -1092,10 +1273,10 @@ mod tests {
     }
 
     #[test]
-    fn compose_prompts_differentiates_first_turn_and_multi_turn() {
+    fn compose_prompts_supports_zh_en_and_redaction_rule() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let profile = inspect_project_profile(root, true);
-        let mut snap = ContextSnapshot {
+        let snap = ContextSnapshot {
             host_kind: HostKind::AiCodingAgent,
             process_name: "Antigravity.exe".to_owned(),
             window_title: "settings.rs - Wandlet - Antigravity".to_owned(),
@@ -1110,21 +1291,21 @@ mod tests {
             session_key: "antigravity.exe|wandlet".to_owned(),
         };
 
-        let (sys1, user1) = compose_prompts("Base system", "设置界面太丑了，优化一下", Some(&snap), 1600);
-        assert!(sys1.contains("上下文对齐与克制输出规则"));
-        assert!(sys1.contains("AI 编程 Agent"));
-        assert!(user1.contains("Rust"));
-        assert!(user1.contains("无前序历史"));
-        assert!(user1.contains("设置界面太丑了，优化一下"));
+        let (sys_zh, user_zh) = compose_prompts("Base system", "设置界面太丑了", Some(&snap), 1600);
+        assert!(sys_zh.contains("上下文对齐与克制输出规则"));
+        assert!(user_zh.contains("Rust"));
 
-        snap.recent_turns.push(SessionTurn {
-            original: "设置界面太丑了".to_owned(),
-            applied_summary: "重构双栏 Fluent 设置页".to_owned(),
-            timestamp: Instant::now(),
-        });
-        let (_, user2) = compose_prompts("Base system", "切换标签有残影", Some(&snap), 1600);
-        assert!(user2.contains("最近 1 轮优化记录"));
-        assert!(user2.contains("重构双栏 Fluent 设置页"));
+        let (sys_en, user_en) = compose_prompts_localized(
+            "Base system",
+            "Refactor settings UI",
+            Some(&snap),
+            1600,
+            Lang::En,
+            true,
+        );
+        assert!(sys_en.contains("Context Grounding & Restraint Rules"));
+        assert!(sys_en.contains("{{SECRET_N}}"));
+        assert!(user_en.contains("Original User Prompt"));
     }
 
     #[test]

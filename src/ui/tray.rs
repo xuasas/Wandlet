@@ -26,9 +26,13 @@ pub const TRAY_CMD_OPEN_CONFIG: usize = 1004;
 pub const TRAY_CMD_EXIT: usize = 1005;
 pub const TRAY_CMD_OPEN_GITHUB: usize = 1006;
 pub const TRAY_CMD_TOGGLE_LANG: usize = 1007;
+pub const TRAY_CMD_UNDO_REPLACE: usize = 1008;
+pub const TRAY_CMD_HISTORY: usize = 1009;
+pub const TRAY_CMD_CHECK_UPDATE: usize = 1010;
 pub const TRAY_CMD_TEMPLATE_BASE: usize = 2000;
+pub const TRAY_CMD_PROFILE_BASE: usize = 3000;
 
-/// Native Win32 system tray icon (`Shell_NotifyIconW`) with Explorer restart recovery.
+/// Native Win32 system tray icon (`Shell_NotifyIconW`) with non-blocking Explorer restart recovery.
 pub struct TrayIcon {
     hwnd: HWND,
     icon: HICON,
@@ -44,8 +48,8 @@ impl TrayIcon {
             icon,
             taskbar_created_msg,
         };
-        if let Err(e) = tray.add_with_retry(enabled, lang) {
-            warn!("{e}; continuing without tray icon until TaskbarCreated");
+        if !tray.try_add_once(enabled, lang) {
+            warn!("Initial Shell_NotifyIconW(NIM_ADD) failed; will retry via timer / TaskbarCreated");
         }
         Ok(tray)
     }
@@ -54,35 +58,27 @@ impl TrayIcon {
         self.taskbar_created_msg
     }
 
-    pub fn recreate(&self, enabled: bool, lang: Lang) {
-        let _ = self.add_with_retry(enabled, lang);
+    /// Non-blocking single attempt to re-add the tray icon after Explorer restart.
+    pub fn try_add_once(&self, enabled: bool, lang: Lang) -> bool {
+        if self.add_or_modify(NIM_ADD, enabled, lang) {
+            return true;
+        }
+        let del_nid = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.hwnd,
+            uID: 1,
+            ..Default::default()
+        };
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &del_nid);
+        }
+        self.add_or_modify(NIM_ADD, enabled, lang)
     }
 
     pub fn update_tooltip(&self, enabled: bool, lang: Lang) {
         if !self.add_or_modify(NIM_MODIFY, enabled, lang) {
             let _ = self.add_or_modify(NIM_ADD, enabled, lang);
         }
-    }
-
-    fn add_with_retry(&self, enabled: bool, lang: Lang) -> std::result::Result<(), &'static str> {
-        for attempt in 0..5 {
-            if self.add_or_modify(NIM_ADD, enabled, lang) {
-                return Ok(());
-            }
-            if attempt < 4 {
-                let del_nid = NOTIFYICONDATAW {
-                    cbSize: size_of::<NOTIFYICONDATAW>() as u32,
-                    hWnd: self.hwnd,
-                    uID: 1,
-                    ..Default::default()
-                };
-                unsafe {
-                    let _ = Shell_NotifyIconW(NIM_DELETE, &del_nid);
-                }
-                std::thread::sleep(std::time::Duration::from_millis(120));
-            }
-        }
-        Err("Shell_NotifyIconW(NIM_ADD) failed after retries")
     }
 
     fn add_or_modify(
@@ -114,7 +110,7 @@ impl TrayIcon {
     }
 
     /// Displays the tray context menu and returns the chosen command ID (or `None`).
-    pub fn show_context_menu(&self, cfg: &AppConfig) -> Option<usize> {
+    pub fn show_context_menu(&self, cfg: &AppConfig, has_undo: bool) -> Option<usize> {
         let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
             return None;
         };
@@ -124,20 +120,33 @@ impl TrayIcon {
             }
             return None;
         };
+        let sub_prof = if cfg.profiles.len() > 1 {
+            unsafe { CreatePopupMenu().ok() }
+        } else {
+            None
+        };
 
         let lang = i18n::resolve_lang(cfg.ui.language);
         let opt_label = win_util::to_wide_null(&match lang {
             Lang::Zh => format!("立即优化当前输入框 ({})", cfg.trigger.hotkey),
             Lang::En => format!("Optimize Active Input ({})", cfg.trigger.hotkey),
         });
+        let undo_label = win_util::to_wide_null(i18n::tr(
+            lang,
+            "撤回上次替换",
+            "Undo Last Replace",
+        ));
         let toggle_label = win_util::to_wide_null(i18n::tr(lang, "启用自动感知", "Enable Auto-Sense"));
         let tmpl_label = win_util::to_wide_null(i18n::tr(lang, "切换提示词模板", "Prompt Template"));
+        let prof_label = win_util::to_wide_null(i18n::tr(lang, "切换模型配置档", "API Profile"));
+        let history_label = win_util::to_wide_null(i18n::tr(lang, "历史记录...", "History..."));
         let lang_label = win_util::to_wide_null(i18n::tr(
             lang,
             "切换界面语言 (English)",
             "Switch Language (简体中文)",
         ));
         let settings_label = win_util::to_wide_null(i18n::tr(lang, "设置...", "Settings..."));
+        let update_label = win_util::to_wide_null(i18n::tr(lang, "检查更新...", "Check for Updates..."));
         let open_cfg_label = win_util::to_wide_null(i18n::tr(
             lang,
             "打开配置文件 (config.toml)",
@@ -157,6 +166,12 @@ impl TrayIcon {
 
         unsafe {
             let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_OPTIMIZE_NOW, PCWSTR(opt_label.as_ptr()));
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING | if has_undo { MF_UNCHECKED } else { MF_GRAYED },
+                TRAY_CMD_UNDO_REPLACE,
+                PCWSTR(undo_label.as_ptr()),
+            );
             let _ = AppendMenuW(
                 menu,
                 MF_STRING | if cfg.trigger.enabled { MF_CHECKED } else { MF_UNCHECKED },
@@ -187,16 +202,37 @@ impl TrayIcon {
                 PCWSTR(tmpl_label.as_ptr()),
             );
 
+            if let Some(sub_p) = sub_prof {
+                for (idx, p) in cfg.profiles.iter().enumerate() {
+                    let item_w = win_util::to_wide_null(&p.name);
+                    let flags = MF_STRING
+                        | if p.id == cfg.active_profile {
+                            MF_CHECKED
+                        } else {
+                            MF_UNCHECKED
+                        };
+                    let _ = AppendMenuW(
+                        sub_p,
+                        flags,
+                        TRAY_CMD_PROFILE_BASE + idx,
+                        PCWSTR(item_w.as_ptr()),
+                    );
+                }
+                let _ = AppendMenuW(
+                    menu,
+                    MF_POPUP,
+                    sub_p.0 as usize,
+                    PCWSTR(prof_label.as_ptr()),
+                );
+            }
+
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_HISTORY, PCWSTR(history_label.as_ptr()));
             let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_TOGGLE_LANG, PCWSTR(lang_label.as_ptr()));
             let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_SETTINGS, PCWSTR(settings_label.as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_UPDATE_ALIAS(), PCWSTR(update_label.as_ptr()));
             let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_OPEN_CONFIG, PCWSTR(open_cfg_label.as_ptr()));
-            let _ = AppendMenuW(
-                menu,
-                MF_STRING | MF_GRAYED,
-                0,
-                PCWSTR(mem_label.as_ptr()),
-            );
+            let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(mem_label.as_ptr()));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_OPEN_GITHUB, PCWSTR(github_label.as_ptr()));
             let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_EXIT, PCWSTR(exit_label.as_ptr()));
@@ -229,6 +265,11 @@ impl TrayIcon {
             None
         }
     }
+}
+
+#[allow(non_snake_case)]
+const fn TRAY_CMD_UPDATE_ALIAS() -> usize {
+    TRAY_CMD_CHECK_UPDATE
 }
 
 impl Drop for TrayIcon {

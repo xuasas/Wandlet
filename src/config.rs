@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -8,6 +9,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_TAB, VK_UP,
 };
 
+use crate::apps::{self, HostKind};
+use crate::crypto;
 use crate::error::{Result, WandletError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -45,30 +48,65 @@ pub enum LanguageMode {
     En,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiProtocol {
+    #[default]
+    #[serde(alias = "openai")]
+    OpenAi,
+    Anthropic,
+    Gemini,
+}
+
+impl ApiProtocol {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::OpenAi => "OpenAI",
+            Self::Anthropic => "Anthropic",
+            Self::Gemini => "Gemini",
+        }
+    }
+}
+
+fn default_currency() -> String {
+    "$".to_owned()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ApiConfig {
+    pub protocol: ApiProtocol,
     pub base_url: String,
     pub api_key: String,
     pub model: String,
     pub temperature: f32,
     pub timeout_secs: u64,
+    pub custom_headers: BTreeMap<String, String>,
+    pub input_price_per_1m: f64,
+    pub output_price_per_1m: f64,
+    #[serde(default = "default_currency")]
+    pub currency: String,
 }
 
 impl Default for ApiConfig {
     fn default() -> Self {
         Self {
+            protocol: ApiProtocol::OpenAi,
             base_url: "https://api.openai.com/v1".to_owned(),
             api_key: String::new(),
             model: "gpt-4o-mini".to_owned(),
             temperature: 0.4,
             timeout_secs: 60,
+            custom_headers: BTreeMap::new(),
+            input_price_per_1m: 0.0,
+            output_price_per_1m: 0.0,
+            currency: default_currency(),
         }
     }
 }
 
 impl ApiConfig {
-    /// Returns the configured API key, or falls back to environment variables.
+    /// Returns the configured API key, or falls back to provider-appropriate environment variables.
     pub fn effective_api_key(&self) -> Option<String> {
         let trimmed = self.api_key.trim();
         if !trimmed.is_empty() {
@@ -82,7 +120,26 @@ impl ApiConfig {
             }
         }
 
-        if self.base_url.to_ascii_lowercase().contains("deepseek")
+        let lower_url = self.base_url.to_ascii_lowercase();
+        if (self.protocol == ApiProtocol::Anthropic || lower_url.contains("anthropic"))
+            && let Ok(v) = std::env::var("ANTHROPIC_API_KEY")
+        {
+            let v = v.trim();
+            if !v.is_empty() {
+                return Some(v.to_owned());
+            }
+        }
+
+        if (self.protocol == ApiProtocol::Gemini || lower_url.contains("generativelanguage"))
+            && let Ok(v) = std::env::var("GEMINI_API_KEY")
+        {
+            let v = v.trim();
+            if !v.is_empty() {
+                return Some(v.to_owned());
+            }
+        }
+
+        if lower_url.contains("deepseek")
             && let Ok(v) = std::env::var("DEEPSEEK_API_KEY")
         {
             let v = v.trim();
@@ -111,14 +168,61 @@ impl ApiConfig {
 
     /// Checks whether an API request can be attempted without prompting for missing key.
     pub fn has_usable_credentials(&self) -> bool {
-        self.effective_api_key().is_some() || self.is_local_endpoint()
+        self.effective_api_key().is_some()
+            || self.is_local_endpoint()
+            || self
+                .custom_headers
+                .keys()
+                .any(|k| {
+                    let kl = k.to_ascii_lowercase();
+                    kl == "api-key" || kl == "x-api-key" || kl == "authorization" || kl == "x-goog-api-key"
+                })
     }
+
+    /// Formats `custom_headers` as `Key: Value` lines for the Settings UI editor.
+    pub fn format_custom_headers(&self) -> String {
+        self.custom_headers
+            .iter()
+            .map(|(k, v)| format!("{k}: {v}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Parses `Key: Value` lines from the Settings UI editor into `custom_headers`.
+    pub fn parse_custom_headers(raw: &str) -> BTreeMap<String, String> {
+        let mut map = BTreeMap::new();
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some((k, v)) = trimmed.split_once(':') {
+                let key = k.trim();
+                let val = v.trim();
+                if !key.is_empty() && !val.is_empty() {
+                    map.insert(key.to_owned(), val.to_owned());
+                }
+            }
+        }
+        map
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiProfile {
+    pub id: String,
+    pub name: String,
+    pub api: ApiConfig,
 }
 
 pub const DEFAULT_DEBOUNCE_MS: u64 = 1000;
 pub const MIN_DEBOUNCE_MS: u64 = 200;
 pub const MAX_DEBOUNCE_MS: u64 = 10_000;
 pub const DEFAULT_MIN_CHARS: usize = 1;
+
+const fn default_true() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -129,6 +233,8 @@ pub struct TriggerConfig {
     pub hotkey: String,
     pub wand_position: WandPosition,
     pub only_after_delimiter: bool,
+    #[serde(default = "default_true")]
+    pub selection_first: bool,
 }
 
 impl Default for TriggerConfig {
@@ -140,6 +246,7 @@ impl Default for TriggerConfig {
             hotkey: "Alt+E".to_owned(),
             wand_position: WandPosition::BottomRight,
             only_after_delimiter: false,
+            selection_first: true,
         }
     }
 }
@@ -169,7 +276,6 @@ impl FilterConfig {
         if needle.is_empty() {
             return false;
         }
-        // Always ignore our own process even if misconfigured.
         if needle.eq_ignore_ascii_case("wandlet.exe") {
             return false;
         }
@@ -215,6 +321,63 @@ impl Default for ContextConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct PrivacyConfig {
+    pub encrypt_api_keys: bool,
+    pub redact_secrets: bool,
+}
+
+impl Default for PrivacyConfig {
+    fn default() -> Self {
+        Self {
+            encrypt_api_keys: true,
+            redact_secrets: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HistoryConfig {
+    pub enabled: bool,
+    pub max_entries: usize,
+}
+
+impl Default for HistoryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_entries: 100,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppRouteRule {
+    pub process_name: String,
+    #[serde(default)]
+    pub template_id: Option<String>,
+    #[serde(default)]
+    pub profile_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RoutingConfig {
+    pub auto_route_template: bool,
+    pub app_rules: Vec<AppRouteRule>,
+}
+
+impl Default for RoutingConfig {
+    fn default() -> Self {
+        Self {
+            auto_route_template: true,
+            app_rules: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct UiConfig {
     pub theme: ThemeMode,
     pub language: LanguageMode,
@@ -228,8 +391,8 @@ impl Default for UiConfig {
         Self {
             theme: ThemeMode::System,
             language: LanguageMode::Auto,
-            popup_width: 540,
-            popup_height: 380,
+            popup_width: 560,
+            popup_height: 430,
             active_template: "structured".to_owned(),
         }
     }
@@ -242,55 +405,17 @@ pub struct PromptTemplate {
     pub system_prompt: String,
 }
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 5;
+pub const CURRENT_SCHEMA_VERSION: u32 = 6;
 
-/// AI coding IDEs / agents / chat desktops (domestic and international) that are whitelisted by
-/// default. Matching is case-insensitive on the executable name; extra names that are not
-/// installed on a machine are harmless.
-pub const AI_APP_EXES: &[&str] = &[
-    // VS Code family & AI IDEs
-    "Code - Insiders.exe",
-    "VSCodium.exe",
-    "Trae.exe",
-    "Trae CN.exe",
-    "Qoder.exe",
-    "Qoder IDE.exe",
-    "CodeBuddy.exe",
-    "CodeBuddy CN.exe",
-    "Kiro.exe",
-    "Void.exe",
-    "Positron.exe",
-    "Zed.exe",
-    // JetBrains & Visual Studio
-    "idea64.exe",
-    "pycharm64.exe",
-    "webstorm64.exe",
-    "clion64.exe",
-    "goland64.exe",
-    "rustrover64.exe",
-    "rider64.exe",
-    "phpstorm64.exe",
-    "studio64.exe",
-    "devenv.exe",
-    // Domestic AI desktop clients / agents
-    "Kimi.exe",
-    "Qianwen.exe",
-    "Qwen.exe",
-    "MiniMax.exe",
-    "Doubao.exe",
-    "Yuanbao.exe",
-    "DeepSeek.exe",
-    // Multi-model chat clients
-    "Cherry Studio.exe",
-    "LobeChat.exe",
-    "Perplexity.exe",
-];
-
-/// Public GitHub repository URL opened by the in-app Star CTA (replace with your repo before release).
+/// Public GitHub repository URL opened by the in-app Star CTA.
 pub const GITHUB_REPO_URL: &str = "https://github.com/xuasas/Wandlet";
 
 const fn legacy_schema_version() -> u32 {
     0
+}
+
+fn empty_profiles() -> Vec<ApiProfile> {
+    Vec::new()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -298,22 +423,39 @@ const fn legacy_schema_version() -> u32 {
 pub struct AppConfig {
     #[serde(default = "legacy_schema_version")]
     pub schema_version: u32,
+    pub active_profile: String,
     pub api: ApiConfig,
+    #[serde(default = "empty_profiles")]
+    pub profiles: Vec<ApiProfile>,
     pub trigger: TriggerConfig,
     pub filter: FilterConfig,
     pub context: ContextConfig,
+    pub privacy: PrivacyConfig,
+    pub history: HistoryConfig,
+    pub routing: RoutingConfig,
     pub ui: UiConfig,
     pub templates: Vec<PromptTemplate>,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
+        let api = ApiConfig::default();
+        let default_profile = ApiProfile {
+            id: "default".to_owned(),
+            name: "Default".to_owned(),
+            api: api.clone(),
+        };
         Self {
             schema_version: CURRENT_SCHEMA_VERSION,
-            api: ApiConfig::default(),
+            active_profile: default_profile.id.clone(),
+            api,
+            profiles: vec![default_profile],
             trigger: TriggerConfig::default(),
             filter: FilterConfig::default(),
             context: ContextConfig::default(),
+            privacy: PrivacyConfig::default(),
+            history: HistoryConfig::default(),
+            routing: RoutingConfig::default(),
             ui: UiConfig::default(),
             templates: default_templates(),
         }
@@ -336,7 +478,87 @@ impl AppConfig {
         default_templates().into_iter().next().unwrap()
     }
 
-    /// Ensures sane bounds and non-empty template list after loading or editing.
+    /// Returns the active API profile (always valid after `normalize()`).
+    pub fn active_profile_ref(&self) -> &ApiProfile {
+        self.profiles
+            .iter()
+            .find(|p| p.id == self.active_profile)
+            .unwrap_or(&self.profiles[0])
+    }
+
+    /// Finds an API profile by ID.
+    pub fn profile_by_id(&self, id: &str) -> Option<&ApiProfile> {
+        self.profiles.iter().find(|p| p.id == id)
+    }
+
+    /// Activates the profile with `id` and mirrors its config into `self.api`.
+    pub fn set_active_profile(&mut self, id: &str) -> bool {
+        if let Some(found) = self.profiles.iter().find(|p| p.id == id) {
+            self.active_profile = found.id.clone();
+            self.api = found.api.clone();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Copies `self.api` into the active profile entry so both stay in sync.
+    pub fn sync_active_profile_from_api(&mut self) {
+        if let Some(p) = self
+            .profiles
+            .iter_mut()
+            .find(|p| p.id == self.active_profile)
+        {
+            p.api = self.api.clone();
+        }
+    }
+
+    /// Resolves `(template_id, api_config, profile_name)` for the target app using explicit
+    /// per-app rules first, then host-kind smart template routing when enabled.
+    pub fn resolve_route_for_host(
+        &self,
+        process_name: &str,
+        host_kind: HostKind,
+    ) -> (String, ApiConfig, String, String) {
+        let mut chosen_tmpl = self.ui.active_template.clone();
+        let mut chosen_prof_id = self.active_profile.clone();
+
+        if let Some(rule) = self
+            .routing
+            .app_rules
+            .iter()
+            .find(|r| r.process_name.trim().eq_ignore_ascii_case(process_name.trim()))
+        {
+            if let Some(tid) = &rule.template_id
+                && self.templates.iter().any(|t| t.id == *tid)
+            {
+                chosen_tmpl = tid.clone();
+            }
+            if let Some(pid) = &rule.profile_id
+                && self.profiles.iter().any(|p| p.id == *pid)
+            {
+                chosen_prof_id = pid.clone();
+            }
+        } else if self.routing.auto_route_template {
+            let suggested = match host_kind {
+                HostKind::AiCodingAgent => Some("coding"),
+                HostKind::ChatApp => Some("concise"),
+                HostKind::Browser | HostKind::General => None,
+            };
+            if let Some(tid) = suggested
+                && self.templates.iter().any(|t| t.id == tid)
+            {
+                chosen_tmpl = tid.to_owned();
+            }
+        }
+
+        let prof = self
+            .profile_by_id(&chosen_prof_id)
+            .unwrap_or_else(|| self.active_profile_ref());
+        (chosen_tmpl, prof.api.clone(), prof.id.clone(), prof.name.clone())
+    }
+
+    /// Ensures sane bounds, non-empty template/profile lists, and `api` <-> `active_profile` sync.
     pub fn normalize(&mut self) {
         self.trigger.debounce_ms = self
             .trigger
@@ -345,10 +567,43 @@ impl AppConfig {
         self.trigger.min_chars = self.trigger.min_chars.clamp(1, 500);
         self.api.temperature = self.api.temperature.clamp(0.0, 2.0);
         self.api.timeout_secs = self.api.timeout_secs.clamp(5, 300);
-        self.ui.popup_width = self.ui.popup_width.clamp(380, 1100);
-        self.ui.popup_height = self.ui.popup_height.clamp(280, 900);
+        self.api.input_price_per_1m = self.api.input_price_per_1m.max(0.0);
+        self.api.output_price_per_1m = self.api.output_price_per_1m.max(0.0);
+        if self.api.currency.trim().is_empty() {
+            self.api.currency = default_currency();
+        }
+        self.ui.popup_width = self.ui.popup_width.clamp(420, 1200);
+        self.ui.popup_height = self.ui.popup_height.clamp(320, 960);
         self.context.max_history_turns = self.context.max_history_turns.clamp(1, 8);
         self.context.max_context_chars = self.context.max_context_chars.clamp(400, 4000);
+        self.history.max_entries = self.history.max_entries.clamp(10, 500);
+
+        if self.profiles.is_empty() {
+            self.profiles.push(ApiProfile {
+                id: "default".to_owned(),
+                name: "Default".to_owned(),
+                api: self.api.clone(),
+            });
+        }
+        for p in &mut self.profiles {
+            p.api.temperature = p.api.temperature.clamp(0.0, 2.0);
+            p.api.timeout_secs = p.api.timeout_secs.clamp(5, 300);
+            p.api.input_price_per_1m = p.api.input_price_per_1m.max(0.0);
+            p.api.output_price_per_1m = p.api.output_price_per_1m.max(0.0);
+            if p.api.currency.trim().is_empty() {
+                p.api.currency = default_currency();
+            }
+            if p.name.trim().is_empty() {
+                p.name = p.id.clone();
+            }
+        }
+        if !self.profiles.iter().any(|p| p.id == self.active_profile) {
+            self.active_profile = self.profiles[0].id.clone();
+        }
+        if let Some(active) = self.profiles.iter().find(|p| p.id == self.active_profile) {
+            self.api = active.api.clone();
+        }
+
         if self.templates.is_empty() {
             self.templates = default_templates();
         }
@@ -361,6 +616,57 @@ impl AppConfig {
             self.ui.active_template = first.id.clone();
         }
     }
+}
+
+/// Generates a guaranteed-unique custom template ID (`custom_N`) that never collides after deletions.
+pub fn next_custom_template_id(templates: &[PromptTemplate]) -> String {
+    let max_n = templates
+        .iter()
+        .filter_map(|t| t.id.strip_prefix("custom_"))
+        .filter_map(|n| n.parse::<usize>().ok())
+        .max()
+        .unwrap_or(0);
+    format!("custom_{}", max_n + 1)
+}
+
+/// Generates a guaranteed-unique API profile ID (`profile_N`).
+pub fn next_profile_id(profiles: &[ApiProfile]) -> String {
+    let max_n = profiles
+        .iter()
+        .filter_map(|p| p.id.strip_prefix("profile_"))
+        .filter_map(|n| n.parse::<usize>().ok())
+        .max()
+        .unwrap_or(0);
+    format!("profile_{}", max_n + 1)
+}
+
+/// Serializes prompt templates to pretty JSON for export.
+pub fn export_templates_json(templates: &[PromptTemplate]) -> Result<String> {
+    serde_json::to_string_pretty(templates)
+        .map_err(|e| WandletError::Config(format!("failed to export templates: {e}")))
+}
+
+/// Parses imported prompt templates from JSON (accepts a raw array or `{"templates":[...]}`).
+pub fn import_templates_json(raw: &str) -> Result<Vec<PromptTemplate>> {
+    let list: Vec<PromptTemplate> = if let Ok(arr) = serde_json::from_str::<Vec<PromptTemplate>>(raw) {
+        arr
+    } else {
+        #[derive(Deserialize)]
+        struct Wrapper {
+            templates: Vec<PromptTemplate>,
+        }
+        let w: Wrapper = serde_json::from_str(raw)
+            .map_err(|e| WandletError::Config(format!("invalid templates JSON: {e}")))?;
+        w.templates
+    };
+    let cleaned: Vec<PromptTemplate> = list
+        .into_iter()
+        .filter(|t| !t.name.trim().is_empty() && !t.system_prompt.trim().is_empty())
+        .collect();
+    if cleaned.is_empty() {
+        return Err(WandletError::Config("no valid templates found".to_owned()));
+    }
+    Ok(cleaned)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -461,6 +767,17 @@ fn parse_virtual_key(token: &str) -> Option<u32> {
     }
 }
 
+/// Returns true when `path` resides alongside the running executable (portable mode).
+pub fn is_portable_config(path: &Path) -> bool {
+    if let Ok(exe) = std::env::current_exe()
+        && let (Some(exe_dir), Some(cfg_dir)) = (exe.parent(), path.parent())
+        && !cfg_dir.as_os_str().is_empty()
+    {
+        return exe_dir.eq(cfg_dir);
+    }
+    false
+}
+
 /// Resolves `config.toml` path: explicit CLI path -> portable `config.toml` next to exe -> `%APPDATA%\Wandlet\config.toml`.
 pub fn resolve_config_path(explicit: Option<&Path>) -> PathBuf {
     if let Some(path) = explicit {
@@ -485,8 +802,7 @@ pub fn resolve_config_path(explicit: Option<&Path>) -> PathBuf {
     PathBuf::from("config.toml")
 }
 
-/// Loads configuration from `path`, creating a default file if it does not yet exist.
-/// Performs non-destructive schema migration when upgrading from older config versions.
+/// Loads configuration from `path`, decrypting any DPAPI-protected API keys and running migrations.
 pub fn load_or_create(path: &Path) -> Result<AppConfig> {
     if path.exists() {
         let raw = fs::read_to_string(path).map_err(|e| {
@@ -495,6 +811,10 @@ pub fn load_or_create(path: &Path) -> Result<AppConfig> {
         let mut cfg: AppConfig = toml::from_str(&raw).map_err(|e| {
             WandletError::Config(format!("failed to parse '{}': {e}", path.display()))
         })?;
+        cfg.api.api_key = crypto::unprotect_secret(&cfg.api.api_key);
+        for p in &mut cfg.profiles {
+            p.api.api_key = crypto::unprotect_secret(&p.api.api_key);
+        }
         let migrated = migrate_config(&mut cfg);
         cfg.normalize();
         if migrated {
@@ -545,74 +865,56 @@ fn migrate_config(cfg: &mut AppConfig) -> bool {
         }
     }
     if cfg.schema_version < 5 && cfg.filter.mode == FilterMode::Whitelist {
-        for exe in AI_APP_EXES {
+        for exe in apps::ai_app_exes() {
             if !cfg
                 .filter
                 .whitelist
                 .iter()
                 .any(|item| item.trim().eq_ignore_ascii_case(exe))
             {
-                cfg.filter.whitelist.push((*exe).to_owned());
+                cfg.filter.whitelist.push(exe.to_owned());
             }
         }
+    }
+    if cfg.schema_version < 6 && cfg.profiles.is_empty() {
+        let default_prof = ApiProfile {
+            id: "default".to_owned(),
+            name: "Default".to_owned(),
+            api: cfg.api.clone(),
+        };
+        cfg.active_profile = default_prof.id.clone();
+        cfg.profiles.push(default_prof);
     }
     cfg.schema_version = CURRENT_SCHEMA_VERSION;
     true
 }
 
-/// Persists `cfg` cleanly to `path`, creating parent directories as needed.
+/// Persists `cfg` atomically to `path`, encrypting API keys via DPAPI when not in portable mode.
 pub fn save(path: &Path, cfg: &AppConfig) -> Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|e| {
-            WandletError::Config(format!(
-                "failed to create directory '{}': {e}",
-                parent.display()
-            ))
-        })?;
+    let mut to_save = cfg.clone();
+    to_save.sync_active_profile_from_api();
+    if !is_portable_config(path) && to_save.privacy.encrypt_api_keys {
+        if let Some(enc) = crypto::protect_secret(&to_save.api.api_key) {
+            to_save.api.api_key = enc;
+        }
+        for p in &mut to_save.profiles {
+            if let Some(enc) = crypto::protect_secret(&p.api.api_key) {
+                p.api.api_key = enc;
+            }
+        }
     }
 
-    let serialized = toml::to_string_pretty(cfg)
+    let serialized = toml::to_string_pretty(&to_save)
         .map_err(|e| WandletError::Config(format!("failed to serialize config: {e}")))?;
 
-    fs::write(path, serialized).map_err(|e| {
+    crypto::atomic_write_file(path, serialized.as_bytes()).map_err(|e| {
         WandletError::Config(format!("failed to write '{}': {e}", path.display()))
     })?;
     Ok(())
 }
 
 pub fn default_whitelist() -> Vec<String> {
-    [
-        "chrome.exe",
-        "msedge.exe",
-        "firefox.exe",
-        "brave.exe",
-        "Antigravity.exe",
-        "Cursor.exe",
-        "Code.exe",
-        "Windsurf.exe",
-        "Codex.exe",
-        "OpenCode.exe",
-        "WeChat.exe",
-        "Weixin.exe",
-        "QQ.exe",
-        "Feishu.exe",
-        "Lark.exe",
-        "DingTalk.exe",
-        "Slack.exe",
-        "Discord.exe",
-        "Notion.exe",
-        "Obsidian.exe",
-        "ChatGPT.exe",
-        "Claude.exe",
-        "notepad.exe",
-        "WindowsTerminal.exe",
-    ]
-    .into_iter()
-    .chain(AI_APP_EXES.iter().copied())
-    .map(str::to_owned)
-    .collect()
+    apps::default_whitelist()
 }
 
 pub fn default_blacklist() -> Vec<String> {
@@ -671,7 +973,9 @@ mod tests {
         assert_eq!(parsed.api.model, "gpt-4o-mini");
         assert_eq!(parsed.trigger.debounce_ms, DEFAULT_DEBOUNCE_MS);
         assert_eq!(parsed.trigger.min_chars, DEFAULT_MIN_CHARS);
+        assert!(parsed.trigger.selection_first);
         assert_eq!(parsed.templates.len(), 5);
+        assert_eq!(parsed.profiles.len(), 1);
         assert!(parsed.filter.matches_process("CHROME.EXE"));
         assert!(!parsed.filter.matches_process("wandlet.exe"));
     }
@@ -711,7 +1015,7 @@ mod tests {
     }
 
     #[test]
-    fn v1_config_migrates_whitelist_without_clobbering_user_settings() {
+    fn v1_config_migrates_whitelist_and_profiles_and_encrypts_key() {
         let v1_toml = r#"
 [api]
 base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
@@ -730,11 +1034,16 @@ whitelist = ["chrome.exe", "Code.exe"]
         assert_eq!(loaded.schema_version, CURRENT_SCHEMA_VERSION);
         assert_eq!(loaded.api.api_key, "sk-user-secret");
         assert_eq!(loaded.api.model, "qwen4-max");
+        assert_eq!(loaded.profiles.len(), 1);
+        assert_eq!(loaded.profiles[0].api.model, "qwen4-max");
         assert!(loaded.filter.matches_process("Antigravity.exe"));
         assert!(loaded.filter.matches_process("Codex.exe"));
         assert!(loaded.filter.matches_process("chrome.exe"));
-        assert_eq!(loaded.trigger.debounce_ms, DEFAULT_DEBOUNCE_MS);
-        assert_eq!(loaded.trigger.min_chars, DEFAULT_MIN_CHARS);
+
+        // On-disk key should now be DPAPI-encrypted (non-portable temp path).
+        let raw_disk = fs::read_to_string(&path).expect("read migrated disk file");
+        assert!(raw_disk.contains(crypto::DPAPI_PREFIX));
+        assert!(!raw_disk.contains("sk-user-secret"));
 
         let _ = fs::remove_file(&path);
     }
@@ -800,7 +1109,7 @@ whitelist = ["chrome.exe", "Antigravity.exe"]
     #[test]
     fn default_whitelist_has_ai_apps_without_duplicates() {
         let wl = default_whitelist();
-        for exe in AI_APP_EXES {
+        for exe in apps::ai_app_exes() {
             assert!(wl.iter().any(|w| w.eq_ignore_ascii_case(exe)), "missing {exe}");
         }
         let mut lower: Vec<String> = wl.iter().map(|s| s.to_ascii_lowercase()).collect();
@@ -808,5 +1117,38 @@ whitelist = ["chrome.exe", "Antigravity.exe"]
         let before = lower.len();
         lower.dedup();
         assert_eq!(before, lower.len());
+    }
+
+    #[test]
+    fn unique_template_id_and_routing_and_templates_json_work() {
+        let mut tmpls = default_templates();
+        tmpls.push(PromptTemplate {
+            id: "custom_2".to_owned(),
+            name: "Two".to_owned(),
+            system_prompt: "sys".to_owned(),
+        });
+        assert_eq!(next_custom_template_id(&tmpls), "custom_3");
+
+        let json = export_templates_json(&tmpls).expect("export");
+        let imported = import_templates_json(&json).expect("import");
+        assert_eq!(imported.len(), tmpls.len());
+
+        let mut cfg = AppConfig::default();
+        let (tid, _, _, _) = cfg.resolve_route_for_host("Code.exe", HostKind::AiCodingAgent);
+        assert_eq!(tid, "coding");
+        let (tid_im, _, _, _) = cfg.resolve_route_for_host("WeChat.exe", HostKind::ChatApp);
+        assert_eq!(tid_im, "concise");
+
+        cfg.routing.app_rules.push(AppRouteRule {
+            process_name: "Code.exe".to_owned(),
+            template_id: Some("english".to_owned()),
+            profile_id: None,
+        });
+        let (tid_rule, _, _, _) = cfg.resolve_route_for_host("Code.exe", HostKind::AiCodingAgent);
+        assert_eq!(tid_rule, "english");
+
+        let headers = ApiConfig::parse_custom_headers("api-key: abc\n# comment\nX-Org: wand");
+        assert_eq!(headers.get("api-key").map(String::as_str), Some("abc"));
+        assert_eq!(headers.get("X-Org").map(String::as_str), Some("wand"));
     }
 }

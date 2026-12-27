@@ -3,18 +3,21 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, RECT,
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, POINT, RECT,
 };
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect,
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromRect,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
     CoUninitialize,
 };
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
-use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+use windows::Win32::System::Registry::{
+    HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW,
+    RegSetKeyValueW,
+};
 use windows::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, OpenProcess, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
@@ -23,12 +26,13 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
     SetProcessDpiAwarenessContext,
 };
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
-    ShellExecuteW,
+    FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FOS_PICKFOLDERS, FileOpenDialog, FileSaveDialog,
+    IFileOpenDialog, IFileSaveDialog, SIGDN_FILESYSPATH, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    EnumWindows, GetClassNameW, GetCursorPos, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, IsWindowVisible, SW_SHOWNORMAL,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR, w};
@@ -169,6 +173,203 @@ pub fn monitor_work_area_and_dpi(rect: PixelRect) -> (PixelRect, u32) {
     };
 
     (work_area, dpi)
+}
+
+/// Returns `(work_area, effective_dpi)` for the monitor currently containing the mouse cursor.
+pub fn monitor_work_area_and_dpi_at_cursor() -> (PixelRect, u32) {
+    let mut pt = POINT::default();
+    let hmon = if unsafe { GetCursorPos(&mut pt).is_ok() } {
+        unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) }
+    } else {
+        unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTONEAREST) }
+    };
+
+    let mut mi = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let work_area = if unsafe { GetMonitorInfoW(hmon, &mut mi).as_bool() } {
+        PixelRect::new(
+            mi.rcWork.left,
+            mi.rcWork.top,
+            mi.rcWork.right,
+            mi.rcWork.bottom,
+        )
+    } else {
+        PixelRect::new(0, 0, 1920, 1040)
+    };
+
+    let mut dpi_x = 96u32;
+    let mut dpi_y = 96u32;
+    let dpi = if unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok() }
+    {
+        dpi_x.max(96)
+    } else {
+        96
+    };
+
+    (work_area, dpi)
+}
+
+const RUN_REG_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+const RUN_REG_VALUE: PCWSTR = w!("Wandlet");
+
+/// Checks whether Wandlet is registered to start automatically with Windows.
+pub fn is_autostart_enabled() -> bool {
+    let mut buf = [0u16; 260];
+    let mut size = (buf.len() * 2) as u32;
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            RUN_REG_KEY,
+            RUN_REG_VALUE,
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+        .is_ok()
+    }
+}
+
+/// Registers or removes Wandlet in `HKCU\...\Run`.
+pub fn set_autostart_enabled(enabled: bool) -> std::result::Result<(), String> {
+    if enabled {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let val = to_wide_null(&format!("\"{}\"", exe.display()));
+        let status = unsafe {
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                RUN_REG_KEY,
+                RUN_REG_VALUE,
+                REG_SZ.0,
+                Some(val.as_ptr().cast()),
+                (val.len() * 2) as u32,
+            )
+        };
+        if status.is_ok() {
+            Ok(())
+        } else {
+            Err(format!("RegSetKeyValueW failed: {status:?}"))
+        }
+    } else {
+        let status = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_REG_KEY, RUN_REG_VALUE) };
+        // Ignore NOT_FOUND (2) when already absent.
+        if status.is_ok() || status.0 == 2 {
+            Ok(())
+        } else {
+            Err(format!("RegDeleteKeyValueW failed: {status:?}"))
+        }
+    }
+}
+
+/// Opens a native Windows file open dialog filtered by `(filter_name, filter_pattern)`.
+pub fn pick_open_file_dialog(
+    owner: HWND,
+    title: &str,
+    filter_name: &str,
+    filter_pattern: &str,
+) -> Option<PathBuf> {
+    let com_hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let need_uninit = com_hr.is_ok();
+
+    let result = (|| -> Option<PathBuf> {
+        let dialog: IFileOpenDialog =
+            unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()? };
+        let opts = unsafe { dialog.GetOptions().ok()? };
+        unsafe {
+            let _ = dialog.SetOptions(opts | FOS_FORCEFILESYSTEM);
+        }
+        let fn_w = to_wide_null(filter_name);
+        let fp_w = to_wide_null(filter_pattern);
+        let spec = [COMDLG_FILTERSPEC {
+            pszName: PCWSTR(fn_w.as_ptr()),
+            pszSpec: PCWSTR(fp_w.as_ptr()),
+        }];
+        let title_w = to_wide_null(title);
+        unsafe {
+            let _ = dialog.SetFileTypes(&spec);
+            let _ = dialog.SetTitle(PCWSTR(title_w.as_ptr()));
+            if dialog.Show(Some(owner)).is_err() {
+                return None;
+            }
+            let item = dialog.GetResult().ok()?;
+            let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            if pwstr.is_null() {
+                return None;
+            }
+            let mut len = 0usize;
+            while *pwstr.0.add(len) != 0 {
+                len += 1;
+            }
+            let path_str = from_wide_slice(std::slice::from_raw_parts(pwstr.0, len));
+            CoTaskMemFree(Some(pwstr.0.cast()));
+            (!path_str.is_empty()).then(|| PathBuf::from(path_str))
+        }
+    })();
+
+    if need_uninit {
+        unsafe {
+            CoUninitialize();
+        }
+    }
+    result
+}
+
+/// Opens a native Windows file save dialog filtered by `(filter_name, filter_pattern)`.
+pub fn pick_save_file_dialog(
+    owner: HWND,
+    title: &str,
+    default_name: &str,
+    filter_name: &str,
+    filter_pattern: &str,
+) -> Option<PathBuf> {
+    let com_hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let need_uninit = com_hr.is_ok();
+
+    let result = (|| -> Option<PathBuf> {
+        let dialog: IFileSaveDialog =
+            unsafe { CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()? };
+        let opts = unsafe { dialog.GetOptions().ok()? };
+        unsafe {
+            let _ = dialog.SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT);
+        }
+        let fn_w = to_wide_null(filter_name);
+        let fp_w = to_wide_null(filter_pattern);
+        let spec = [COMDLG_FILTERSPEC {
+            pszName: PCWSTR(fn_w.as_ptr()),
+            pszSpec: PCWSTR(fp_w.as_ptr()),
+        }];
+        let title_w = to_wide_null(title);
+        let name_w = to_wide_null(default_name);
+        unsafe {
+            let _ = dialog.SetFileTypes(&spec);
+            let _ = dialog.SetTitle(PCWSTR(title_w.as_ptr()));
+            let _ = dialog.SetFileName(PCWSTR(name_w.as_ptr()));
+            if dialog.Show(Some(owner)).is_err() {
+                return None;
+            }
+            let item = dialog.GetResult().ok()?;
+            let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            if pwstr.is_null() {
+                return None;
+            }
+            let mut len = 0usize;
+            while *pwstr.0.add(len) != 0 {
+                len += 1;
+            }
+            let path_str = from_wide_slice(std::slice::from_raw_parts(pwstr.0, len));
+            CoTaskMemFree(Some(pwstr.0.cast()));
+            (!path_str.is_empty()).then(|| PathBuf::from(path_str))
+        }
+    })();
+
+    if need_uninit {
+        unsafe {
+            CoUninitialize();
+        }
+    }
+    result
 }
 
 /// Checks Windows personalization registry key to determine if Dark Mode is active for apps.

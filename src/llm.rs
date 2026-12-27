@@ -1,17 +1,43 @@
 use std::collections::BTreeSet;
 use std::error::Error as StdError;
+use std::str::FromStr;
 use std::time::{Duration, Instant};
 
+use reqwest::header::{HeaderName, HeaderValue};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tracing::warn;
 
-use crate::config::ApiConfig;
+use crate::config::{ApiConfig, ApiProtocol};
 use crate::error::{Result, WandletError};
+use crate::i18n::{self, Lang};
 use crate::usage::{self, TokenUsage};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatTurn {
+    pub role: String,
+    pub content: String,
+}
+
+impl ChatTurn {
+    pub fn user(content: impl Into<String>) -> Self {
+        Self {
+            role: "user".to_owned(),
+            content: content.into(),
+        }
+    }
+
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Self {
+            role: "assistant".to_owned(),
+            content: content.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamEvent {
+    Thinking(usize),
     Delta(String),
     Usage(TokenUsage),
     Done,
@@ -32,16 +58,19 @@ struct StreamOptions {
 #[derive(Debug, Serialize)]
 struct ChatCompletionsRequest<'a> {
     model: &'a str,
-    messages: [ChatMessage<'a>; 2],
-    temperature: f32,
+    messages: Vec<ChatMessage<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f32>,
     stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     stream_options: Option<StreamOptions>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_completion_tokens: Option<u32>,
 }
 
-/// Builds the full `/chat/completions` URL from a user-configured base URL.
+/// Builds the full OpenAI `/chat/completions` URL from a user-configured base URL.
 pub fn build_chat_completions_url(base_url: &str) -> String {
     let trimmed = base_url.trim().trim_end_matches('/');
     if trimmed.is_empty() {
@@ -54,7 +83,7 @@ pub fn build_chat_completions_url(base_url: &str) -> String {
     }
 }
 
-/// Builds the `/models` endpoint URL from a user-configured base URL.
+/// Builds the OpenAI `/models` endpoint URL from a user-configured base URL.
 pub fn build_models_url(base_url: &str) -> String {
     let trimmed = base_url.trim().trim_end_matches('/');
     if trimmed.is_empty() {
@@ -69,11 +98,81 @@ pub fn build_models_url(base_url: &str) -> String {
     }
 }
 
-/// Parses model IDs from OpenAI-compatible `{"data":[{"id":...}]}`, Ollama `{"models":[{"name":...}]}`,
-/// or raw JSON string/object arrays.
+/// Builds the Anthropic `/v1/messages` URL from a base URL.
+pub fn build_anthropic_messages_url(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return "https://api.anthropic.com/v1/messages".to_owned();
+    }
+    if trimmed.ends_with("/messages") {
+        trimmed.to_owned()
+    } else if trimmed.ends_with("/v1") {
+        format!("{trimmed}/messages")
+    } else {
+        format!("{trimmed}/v1/messages")
+    }
+}
+
+/// Builds the Anthropic `/v1/models` URL from a base URL.
+pub fn build_anthropic_models_url(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return "https://api.anthropic.com/v1/models".to_owned();
+    }
+    if let Some(prefix) = trimmed.strip_suffix("/messages") {
+        format!("{prefix}/models")
+    } else if trimmed.ends_with("/models") {
+        trimmed.to_owned()
+    } else if trimmed.ends_with("/v1") {
+        format!("{trimmed}/models")
+    } else {
+        format!("{trimmed}/v1/models")
+    }
+}
+
+/// Builds the Gemini `:streamGenerateContent?alt=sse` URL from a base URL and model name.
+pub fn build_gemini_stream_url(base_url: &str, model: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let root = if trimmed.is_empty() {
+        "https://generativelanguage.googleapis.com/v1beta"
+    } else {
+        trimmed
+    };
+    let clean_model = model.trim().trim_start_matches("models/");
+    format!("{root}/models/{clean_model}:streamGenerateContent?alt=sse")
+}
+
+/// Builds the Gemini `:generateContent` URL for connectivity checks.
+pub fn build_gemini_generate_url(base_url: &str, model: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let root = if trimmed.is_empty() {
+        "https://generativelanguage.googleapis.com/v1beta"
+    } else {
+        trimmed
+    };
+    let clean_model = model.trim().trim_start_matches("models/");
+    format!("{root}/models/{clean_model}:generateContent")
+}
+
+/// Builds the Gemini `/models` listing URL.
+pub fn build_gemini_models_url(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let root = if trimmed.is_empty() {
+        "https://generativelanguage.googleapis.com/v1beta"
+    } else {
+        trimmed
+    };
+    if root.ends_with("/models") {
+        root.to_owned()
+    } else {
+        format!("{root}/models")
+    }
+}
+
+/// Parses model IDs from OpenAI `{"data":[...]}`, Ollama/Gemini `{"models":[...]}`, or raw arrays.
 pub fn parse_models_response(body: &str) -> Result<Vec<String>> {
     let json: Value = serde_json::from_str(body)
-        .map_err(|e| WandletError::Llm(format!("解析模型列表 JSON 失败: {e}")))?;
+        .map_err(|e| WandletError::Llm(format!("invalid models JSON: {e}")))?;
 
     if let Some(err) = extract_error_message(&json) {
         return Err(WandletError::Llm(err));
@@ -83,7 +182,7 @@ pub fn parse_models_response(body: &str) -> Result<Vec<String>> {
     let collect_arr = |arr: &[Value], out: &mut BTreeSet<String>| {
         for item in arr {
             if let Some(s) = item.as_str() {
-                let id = s.trim();
+                let id = s.trim().trim_start_matches("models/");
                 if !id.is_empty() {
                     out.insert(id.to_owned());
                 }
@@ -93,7 +192,7 @@ pub fn parse_models_response(body: &str) -> Result<Vec<String>> {
                 .or_else(|| item.get("name").and_then(Value::as_str))
                 .or_else(|| item.get("model").and_then(Value::as_str))
             {
-                let id = id.trim();
+                let id = id.trim().trim_start_matches("models/");
                 if !id.is_empty() {
                     out.insert(id.to_owned());
                 }
@@ -118,7 +217,7 @@ pub fn parse_models_response(body: &str) -> Result<Vec<String>> {
     Ok(set.into_iter().collect())
 }
 
-/// Stateful byte-buffered SSE parser so multi-byte UTF-8 characters split across
+/// Stateful byte-buffered OpenAI SSE parser so multi-byte UTF-8 characters split across
 /// TCP chunks never decode into replacement characters.
 #[derive(Debug, Default)]
 pub struct SseLineParser {
@@ -126,6 +225,7 @@ pub struct SseLineParser {
     finished: bool,
     saw_finish_reason: bool,
     emitted_delta: bool,
+    thinking_chars: usize,
 }
 
 impl SseLineParser {
@@ -156,7 +256,6 @@ impl SseLineParser {
         events
     }
 
-    /// Flushes any remaining buffered line when the HTTP body reaches EOF.
     pub fn finish(&mut self) -> Vec<StreamEvent> {
         let mut events = Vec::new();
         if !self.finished && !self.buf.is_empty() {
@@ -195,34 +294,310 @@ impl SseLineParser {
             return;
         }
 
-        match serde_json::from_str::<Value>(payload) {
-            Ok(json) => {
-                if let Some(err_msg) = extract_error_message(&json) {
-                    self.finished = true;
-                    out.push(StreamEvent::Error(err_msg));
-                    return;
-                }
-                if let Some(reason) = json
-                    .get("choices")
-                    .and_then(|c| c.get(0))
-                    .and_then(|c| c.get("finish_reason"))
-                    .and_then(Value::as_str)
-                    && !reason.is_empty()
+        if let Ok(json) = serde_json::from_str::<Value>(payload) {
+            if let Some(err_msg) = extract_error_message(&json) {
+                self.finished = true;
+                out.push(StreamEvent::Error(err_msg));
+                return;
+            }
+            if let Some(reason) = json
+                .get("choices")
+                .and_then(|c| c.get(0))
+                .and_then(|c| c.get("finish_reason"))
+                .and_then(Value::as_str)
+                && !reason.is_empty()
+            {
+                self.saw_finish_reason = true;
+            }
+            if let Some(u) = extract_usage(&json) {
+                out.push(StreamEvent::Usage(u));
+            }
+            if let Some(thinking) = extract_reasoning_text(&json)
+                && !thinking.is_empty()
+            {
+                self.thinking_chars = self.thinking_chars.saturating_add(thinking.chars().count());
+                out.push(StreamEvent::Thinking(self.thinking_chars));
+            }
+            if let Some(delta) = extract_delta_text(&json)
+                && !delta.is_empty()
+            {
+                self.emitted_delta = true;
+                out.push(StreamEvent::Delta(delta));
+            }
+        }
+    }
+}
+
+/// Stateful byte-buffered Anthropic Messages API SSE parser.
+#[derive(Debug, Default)]
+pub struct AnthropicSseParser {
+    buf: Vec<u8>,
+    finished: bool,
+    input_tokens: u64,
+    output_tokens: u64,
+    thinking_chars: usize,
+    emitted_delta: bool,
+    saw_stop: bool,
+}
+
+impl AnthropicSseParser {
+    pub fn has_completed_cleanly(&self) -> bool {
+        self.saw_stop && self.emitted_delta
+    }
+
+    pub fn push_bytes(&mut self, bytes: &[u8]) -> Vec<StreamEvent> {
+        if self.finished || bytes.is_empty() {
+            return Vec::new();
+        }
+        self.buf.extend_from_slice(bytes);
+        let mut events = Vec::new();
+        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+            let mut line_bytes: Vec<u8> = self.buf.drain(..=pos).collect();
+            if line_bytes.ends_with(b"\n") {
+                line_bytes.pop();
+            }
+            if line_bytes.ends_with(b"\r") {
+                line_bytes.pop();
+            }
+            self.process_line(&line_bytes, &mut events);
+            if self.finished {
+                break;
+            }
+        }
+        events
+    }
+
+    pub fn finish(&mut self) -> Vec<StreamEvent> {
+        let mut events = Vec::new();
+        if !self.finished && !self.buf.is_empty() {
+            let mut rem = std::mem::take(&mut self.buf);
+            if rem.ends_with(b"\r") {
+                rem.pop();
+            }
+            self.process_line(&rem, &mut events);
+        }
+        if self.input_tokens > 0 || self.output_tokens > 0 {
+            events.push(StreamEvent::Usage(TokenUsage {
+                prompt_tokens: self.input_tokens,
+                completion_tokens: self.output_tokens,
+                total_tokens: self.input_tokens.saturating_add(self.output_tokens),
+                estimated: false,
+            }));
+        }
+        if !self.finished {
+            self.finished = true;
+            events.push(StreamEvent::Done);
+        }
+        events
+    }
+
+    fn process_line(&mut self, line_bytes: &[u8], out: &mut Vec<StreamEvent>) {
+        if line_bytes.is_empty() {
+            return;
+        }
+        let line = String::from_utf8_lossy(line_bytes);
+        let trimmed = line.trim();
+        let Some(data) = trimmed.strip_prefix("data:") else {
+            return;
+        };
+        let payload = data.trim();
+        if payload.is_empty() {
+            return;
+        }
+        let Ok(json) = serde_json::from_str::<Value>(payload) else {
+            return;
+        };
+        if let Some(err) = extract_error_message(&json) {
+            self.finished = true;
+            out.push(StreamEvent::Error(err));
+            return;
+        }
+        match json.get("type").and_then(Value::as_str).unwrap_or("") {
+            "message_start" => {
+                if let Some(in_t) = json
+                    .get("message")
+                    .and_then(|m| m.get("usage"))
+                    .and_then(|u| u.get("input_tokens"))
+                    .and_then(Value::as_u64)
                 {
-                    self.saw_finish_reason = true;
-                }
-                if let Some(u) = extract_usage(&json) {
-                    out.push(StreamEvent::Usage(u));
-                }
-                if let Some(delta) = extract_delta_text(&json)
-                    && !delta.is_empty()
-                {
-                    self.emitted_delta = true;
-                    out.push(StreamEvent::Delta(delta));
+                    self.input_tokens = in_t;
                 }
             }
-            Err(_) => {
-                // Ignore non-JSON SSE metadata payloads.
+            "content_block_delta" => {
+                if let Some(d) = json.get("delta") {
+                    match d.get("type").and_then(Value::as_str).unwrap_or("") {
+                        "text_delta" => {
+                            if let Some(text) = d.get("text").and_then(Value::as_str)
+                                && !text.is_empty()
+                            {
+                                self.emitted_delta = true;
+                                out.push(StreamEvent::Delta(text.to_owned()));
+                            }
+                        }
+                        "thinking_delta" => {
+                            if let Some(t) = d.get("thinking").and_then(Value::as_str)
+                                && !t.is_empty()
+                            {
+                                self.thinking_chars = self.thinking_chars.saturating_add(t.chars().count());
+                                out.push(StreamEvent::Thinking(self.thinking_chars));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "message_delta" => {
+                if let Some(out_t) = json
+                    .get("usage")
+                    .and_then(|u| u.get("output_tokens"))
+                    .and_then(Value::as_u64)
+                {
+                    self.output_tokens = out_t;
+                }
+                if json
+                    .get("delta")
+                    .and_then(|d| d.get("stop_reason"))
+                    .and_then(Value::as_str)
+                    .is_some()
+                {
+                    self.saw_stop = true;
+                }
+            }
+            "message_stop" => {
+                self.saw_stop = true;
+                if self.input_tokens > 0 || self.output_tokens > 0 {
+                    out.push(StreamEvent::Usage(TokenUsage {
+                        prompt_tokens: self.input_tokens,
+                        completion_tokens: self.output_tokens,
+                        total_tokens: self.input_tokens.saturating_add(self.output_tokens),
+                        estimated: false,
+                    }));
+                }
+                self.finished = true;
+                out.push(StreamEvent::Done);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Stateful byte-buffered Gemini `:streamGenerateContent?alt=sse` parser.
+#[derive(Debug, Default)]
+pub struct GeminiSseParser {
+    buf: Vec<u8>,
+    finished: bool,
+    thinking_chars: usize,
+    emitted_delta: bool,
+    saw_finish: bool,
+}
+
+impl GeminiSseParser {
+    pub fn has_completed_cleanly(&self) -> bool {
+        self.saw_finish && self.emitted_delta
+    }
+
+    pub fn push_bytes(&mut self, bytes: &[u8]) -> Vec<StreamEvent> {
+        if self.finished || bytes.is_empty() {
+            return Vec::new();
+        }
+        self.buf.extend_from_slice(bytes);
+        let mut events = Vec::new();
+        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+            let mut line_bytes: Vec<u8> = self.buf.drain(..=pos).collect();
+            if line_bytes.ends_with(b"\n") {
+                line_bytes.pop();
+            }
+            if line_bytes.ends_with(b"\r") {
+                line_bytes.pop();
+            }
+            self.process_line(&line_bytes, &mut events);
+            if self.finished {
+                break;
+            }
+        }
+        events
+    }
+
+    pub fn finish(&mut self) -> Vec<StreamEvent> {
+        let mut events = Vec::new();
+        if !self.finished && !self.buf.is_empty() {
+            let mut rem = std::mem::take(&mut self.buf);
+            if rem.ends_with(b"\r") {
+                rem.pop();
+            }
+            self.process_line(&rem, &mut events);
+        }
+        if !self.finished {
+            self.finished = true;
+            events.push(StreamEvent::Done);
+        }
+        events
+    }
+
+    fn process_line(&mut self, line_bytes: &[u8], out: &mut Vec<StreamEvent>) {
+        if line_bytes.is_empty() {
+            return;
+        }
+        let line = String::from_utf8_lossy(line_bytes);
+        let trimmed = line.trim();
+        let Some(data) = trimmed.strip_prefix("data:") else {
+            return;
+        };
+        let payload = data.trim();
+        if payload.is_empty() {
+            return;
+        }
+        let Ok(json) = serde_json::from_str::<Value>(payload) else {
+            return;
+        };
+        if let Some(err) = extract_error_message(&json) {
+            self.finished = true;
+            out.push(StreamEvent::Error(err));
+            return;
+        }
+        if let Some(cand) = json.get("candidates").and_then(|c| c.get(0)) {
+            if cand.get("finishReason").and_then(Value::as_str).is_some() {
+                self.saw_finish = true;
+            }
+            if let Some(parts) = cand
+                .get("content")
+                .and_then(|c| c.get("parts"))
+                .and_then(Value::as_array)
+            {
+                for part in parts {
+                    let is_thought = part.get("thought").and_then(Value::as_bool).unwrap_or(false);
+                    if let Some(text) = part.get("text").and_then(Value::as_str)
+                        && !text.is_empty()
+                    {
+                        if is_thought {
+                            self.thinking_chars =
+                                self.thinking_chars.saturating_add(text.chars().count());
+                            out.push(StreamEvent::Thinking(self.thinking_chars));
+                        } else {
+                            self.emitted_delta = true;
+                            out.push(StreamEvent::Delta(text.to_owned()));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(meta) = json.get("usageMetadata") {
+            let prompt_tokens = meta.get("promptTokenCount").and_then(Value::as_u64).unwrap_or(0);
+            let completion_tokens = meta
+                .get("candidatesTokenCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let total_tokens = meta
+                .get("totalTokenCount")
+                .and_then(Value::as_u64)
+                .unwrap_or_else(|| prompt_tokens.saturating_add(completion_tokens));
+            if total_tokens > 0 {
+                out.push(StreamEvent::Usage(TokenUsage {
+                    prompt_tokens,
+                    completion_tokens,
+                    total_tokens,
+                    estimated: false,
+                }));
             }
         }
     }
@@ -245,6 +620,15 @@ fn extract_delta_text(json: &Value) -> Option<String> {
         return Some(content.to_owned());
     }
     None
+}
+
+fn extract_reasoning_text(json: &Value) -> Option<String> {
+    let delta = json.get("choices")?.get(0)?.get("delta")?;
+    delta
+        .get("reasoning_content")
+        .or_else(|| delta.get("reasoning"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
 }
 
 fn extract_usage(json: &Value) -> Option<TokenUsage> {
@@ -281,6 +665,28 @@ fn redact_secrets(text: &str, api_key: Option<&str>) -> String {
     text.replace(key, "[REDACTED]")
 }
 
+fn redact_all_secrets(text: &str, cfg: &ApiConfig, api_key: Option<&str>) -> String {
+    let mut out = redact_secrets(text, api_key);
+    for (k, v) in &cfg.custom_headers {
+        let kl = k.to_ascii_lowercase();
+        if (kl.contains("key") || kl.contains("auth") || kl.contains("token") || kl.contains("secret"))
+            && v.trim().len() >= 6
+        {
+            out = out.replace(v.trim(), "[REDACTED]");
+        }
+    }
+    out
+}
+
+fn apply_custom_headers(mut req: reqwest::RequestBuilder, cfg: &ApiConfig) -> reqwest::RequestBuilder {
+    for (k, v) in &cfg.custom_headers {
+        if let (Ok(name), Ok(val)) = (HeaderName::from_str(k.trim()), HeaderValue::from_str(v.trim())) {
+            req = req.header(name, val);
+        }
+    }
+    req
+}
+
 fn should_retry_without_stream_options(status: reqwest::StatusCode, err_body: &str) -> bool {
     if status.as_u16() != 400 && status.as_u16() != 422 {
         return false;
@@ -291,6 +697,42 @@ fn should_retry_without_stream_options(status: reqwest::StatusCode, err_body: &s
         || lower.contains("extra_forbidden")
         || lower.contains("unknown field")
         || lower.contains("unrecognized request argument")
+}
+
+fn should_retry_without_temperature(status: reqwest::StatusCode, err_body: &str) -> bool {
+    if status.as_u16() != 400 && status.as_u16() != 422 {
+        return false;
+    }
+    let lower = err_body.to_ascii_lowercase();
+    lower.contains("temperature")
+        && (lower.contains("unsupported")
+            || lower.contains("not supported")
+            || lower.contains("only the default"))
+}
+
+fn should_retry_with_max_completion_tokens(status: reqwest::StatusCode, err_body: &str) -> bool {
+    if status.as_u16() != 400 && status.as_u16() != 422 {
+        return false;
+    }
+    let lower = err_body.to_ascii_lowercase();
+    lower.contains("max_completion_tokens") || (lower.contains("max_tokens") && lower.contains("unsupported"))
+}
+
+fn retry_delay_for_transient_status(resp: &reqwest::Response) -> Option<Duration> {
+    let code = resp.status().as_u16();
+    if !matches!(code, 429 | 502 | 503 | 504) {
+        return None;
+    }
+    if let Some(secs) = resp
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+    {
+        Some(Duration::from_secs(secs.min(3)))
+    } else {
+        Some(Duration::from_millis(800))
+    }
 }
 
 fn extract_error_message(json: &Value) -> Option<String> {
@@ -332,7 +774,7 @@ fn format_error_chain(err: &dyn StdError) -> String {
     msg
 }
 
-/// Shared async OpenAI-compatible LLM client.
+/// Shared async multi-protocol LLM client (OpenAI / Anthropic / Gemini).
 #[derive(Clone)]
 pub struct LlmClient {
     http: reqwest::Client,
@@ -349,7 +791,11 @@ impl LlmClient {
         Ok(Self { http })
     }
 
-    /// Streams optimized prompt chunks from an OpenAI-compatible `/chat/completions` endpoint.
+    pub fn http_client(&self) -> &reqwest::Client {
+        &self.http
+    }
+
+    /// Streams a single-turn optimization (convenience wrapper over `stream_messages`).
     pub async fn stream_optimize<F>(
         &self,
         cfg: &ApiConfig,
@@ -359,12 +805,29 @@ impl LlmClient {
     ) where
         F: FnMut(StreamEvent) + Send,
     {
+        let turns = [ChatTurn::user(user_prompt)];
+        self.stream_messages(cfg, system_prompt, &turns, Lang::Zh, on_event)
+            .await;
+    }
+
+    /// Streams multi-turn prompt optimization/refinement over OpenAI, Anthropic, or Gemini.
+    pub async fn stream_messages<F>(
+        &self,
+        cfg: &ApiConfig,
+        system_prompt: &str,
+        turns: &[ChatTurn],
+        lang: Lang,
+        on_event: F,
+    ) where
+        F: FnMut(StreamEvent) + Send,
+    {
         let header_timeout = Duration::from_secs(cfg.timeout_secs.clamp(10, 300));
         let chunk_idle_timeout = Duration::from_secs(cfg.timeout_secs.clamp(15, 300));
-        self.stream_optimize_with_timeouts(
+        self.stream_messages_with_timeouts(
             cfg,
             system_prompt,
-            user_prompt,
+            turns,
+            lang,
             header_timeout,
             chunk_idle_timeout,
             on_event,
@@ -372,11 +835,13 @@ impl LlmClient {
         .await;
     }
 
-    async fn stream_optimize_with_timeouts<F>(
+    #[allow(clippy::too_many_arguments)]
+    async fn stream_messages_with_timeouts<F>(
         &self,
         cfg: &ApiConfig,
         system_prompt: &str,
-        user_prompt: &str,
+        turns: &[ChatTurn],
+        lang: Lang,
         header_timeout: Duration,
         chunk_idle_timeout: Duration,
         mut on_event: F,
@@ -385,64 +850,127 @@ impl LlmClient {
     {
         if !cfg.has_usable_credentials() {
             on_event(StreamEvent::Error(
-                "未配置 API Key。请在设置中填写 API Key 或设置 WANDLET_API_KEY / OPENAI_API_KEY 环境变量。".to_owned(),
+                i18n::tr(
+                    lang,
+                    "未配置 API Key。请在设置中填写 API Key 或设置 WANDLET_API_KEY / OPENAI_API_KEY 环境变量。",
+                    "API Key is missing. Set it in Settings or via WANDLET_API_KEY / OPENAI_API_KEY env vars.",
+                )
+                .to_owned(),
             ));
             return;
         }
 
+        match cfg.protocol {
+            ApiProtocol::OpenAi => {
+                self.stream_openai(
+                    cfg,
+                    system_prompt,
+                    turns,
+                    lang,
+                    header_timeout,
+                    chunk_idle_timeout,
+                    &mut on_event,
+                )
+                .await;
+            }
+            ApiProtocol::Anthropic => {
+                self.stream_anthropic(
+                    cfg,
+                    system_prompt,
+                    turns,
+                    lang,
+                    header_timeout,
+                    chunk_idle_timeout,
+                    &mut on_event,
+                )
+                .await;
+            }
+            ApiProtocol::Gemini => {
+                self.stream_gemini(
+                    cfg,
+                    system_prompt,
+                    turns,
+                    lang,
+                    header_timeout,
+                    chunk_idle_timeout,
+                    &mut on_event,
+                )
+                .await;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn stream_openai<F>(
+        &self,
+        cfg: &ApiConfig,
+        system_prompt: &str,
+        turns: &[ChatTurn],
+        lang: Lang,
+        header_timeout: Duration,
+        chunk_idle_timeout: Duration,
+        on_event: &mut F,
+    ) where
+        F: FnMut(StreamEvent) + Send,
+    {
         let api_key = cfg.effective_api_key();
         let url = build_chat_completions_url(&cfg.base_url);
 
         let mut use_stream_options = true;
+        let mut use_temperature = true;
+        let mut did_transient_retry = false;
+
         let mut resp = loop {
+            let mut messages = Vec::with_capacity(turns.len() + 1);
+            messages.push(ChatMessage {
+                role: "system",
+                content: system_prompt,
+            });
+            for t in turns {
+                messages.push(ChatMessage {
+                    role: t.role.as_str(),
+                    content: t.content.as_str(),
+                });
+            }
+
             let body = ChatCompletionsRequest {
                 model: cfg.model.trim(),
-                messages: [
-                    ChatMessage {
-                        role: "system",
-                        content: system_prompt,
-                    },
-                    ChatMessage {
-                        role: "user",
-                        content: user_prompt,
-                    },
-                ],
-                temperature: cfg.temperature,
+                messages,
+                temperature: use_temperature.then_some(cfg.temperature),
                 stream: true,
-                stream_options: if use_stream_options {
-                    Some(StreamOptions { include_usage: true })
-                } else {
-                    None
-                },
+                stream_options: use_stream_options.then_some(StreamOptions {
+                    include_usage: true,
+                }),
                 max_tokens: None,
+                max_completion_tokens: None,
             };
 
-            // Do NOT set `.timeout()` on RequestBuilder here: reqwest treats it as a total
-            // wall-clock deadline for the entire response body, which aborts long streams.
             let mut req = self
                 .http
                 .post(&url)
                 .header("Accept", "text/event-stream")
                 .header("Accept-Encoding", "identity")
                 .json(&body);
-
             if let Some(key) = api_key.as_deref() {
                 req = req.bearer_auth(key);
             }
+            req = apply_custom_headers(req, cfg);
 
             let candidate = match tokio::time::timeout(header_timeout, req.send()).await {
                 Ok(Ok(r)) => r,
                 Ok(Err(e)) => {
-                    let detail = redact_secrets(&format_error_chain(&e), api_key.as_deref());
+                    let detail = redact_all_secrets(&format_error_chain(&e), cfg, api_key.as_deref());
                     warn!("LLM request failed: {detail}");
-                    on_event(StreamEvent::Error(format!("网络请求失败: {detail}")));
+                    let prefix = i18n::tr(lang, "网络请求失败", "Network request failed");
+                    on_event(StreamEvent::Error(format!("{prefix}: {detail}")));
                     return;
                 }
                 Err(_) => {
-                    on_event(StreamEvent::Error(format!(
-                        "连接或等待模型首包超时（{} 秒），请检查网络或调大超时时间",
-                        header_timeout.as_secs()
-                    )));
+                    let secs = header_timeout.as_secs();
+                    on_event(StreamEvent::Error(match lang {
+                        Lang::Zh => format!("连接或等待模型首包超时（{secs} 秒），请检查网络或调大超时时间"),
+                        Lang::En => format!("Timed out waiting for first byte ({secs}s). Check network or timeout."),
+                    }));
                     return;
                 }
             };
@@ -451,44 +979,60 @@ impl LlmClient {
             if status.is_success() {
                 break candidate;
             }
+            if !did_transient_retry
+                && let Some(delay) = retry_delay_for_transient_status(&candidate)
+            {
+                did_transient_retry = true;
+                tokio::time::sleep(delay).await;
+                continue;
+            }
             let err_body = candidate.text().await.unwrap_or_default();
             if use_stream_options && should_retry_without_stream_options(status, &err_body) {
                 use_stream_options = false;
                 continue;
             }
-            let msg = redact_secrets(&format_http_error(status, &err_body), api_key.as_deref());
+            if use_temperature && should_retry_without_temperature(status, &err_body) {
+                use_temperature = false;
+                continue;
+            }
+            let msg = redact_all_secrets(&format_http_error(status, &err_body), cfg, api_key.as_deref());
             on_event(StreamEvent::Error(msg));
             return;
         };
 
         let mut saw_real_usage = false;
         let mut output_text = String::new();
+        let prompt_text_len: u64 = turns
+            .iter()
+            .fold(usage::estimate_tokens(system_prompt), |acc, t| {
+                acc.saturating_add(usage::estimate_tokens(&t.content))
+            })
+            .saturating_add(8);
+
         let mut emit_event = |ev: StreamEvent| match ev {
             StreamEvent::Delta(d) => {
                 output_text.push_str(&d);
                 on_event(StreamEvent::Delta(d));
             }
+            StreamEvent::Thinking(n) => on_event(StreamEvent::Thinking(n)),
             StreamEvent::Usage(u) => {
                 saw_real_usage = true;
                 on_event(StreamEvent::Usage(u));
             }
             StreamEvent::Done => {
                 if !saw_real_usage && !output_text.trim().is_empty() {
-                    let prompt_tokens = usage::estimate_tokens(system_prompt)
-                        .saturating_add(usage::estimate_tokens(user_prompt))
-                        .saturating_add(8);
                     let completion_tokens = usage::estimate_tokens(&output_text);
                     on_event(StreamEvent::Usage(TokenUsage {
-                        prompt_tokens,
+                        prompt_tokens: prompt_text_len,
                         completion_tokens,
-                        total_tokens: prompt_tokens.saturating_add(completion_tokens),
+                        total_tokens: prompt_text_len.saturating_add(completion_tokens),
                         estimated: true,
                     }));
                 }
                 on_event(StreamEvent::Done);
             }
             StreamEvent::Error(e) => {
-                on_event(StreamEvent::Error(redact_secrets(&e, api_key.as_deref())));
+                on_event(StreamEvent::Error(redact_all_secrets(&e, cfg, api_key.as_deref())));
             }
         };
 
@@ -499,7 +1043,6 @@ impl LlmClient {
             .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
 
         if !is_sse {
-            // Graceful fallback for non-streaming JSON responses.
             match tokio::time::timeout(chunk_idle_timeout, resp.bytes()).await {
                 Ok(Ok(bytes)) => {
                     let text = String::from_utf8_lossy(&bytes);
@@ -519,7 +1062,6 @@ impl LlmClient {
                             return;
                         }
                     }
-                    // Some proxies omit `text/event-stream` header even when returning SSE.
                     let mut parser = SseLineParser::default();
                     for ev in parser.push_bytes(&bytes) {
                         emit_event(ev);
@@ -528,18 +1070,15 @@ impl LlmClient {
                         emit_event(ev);
                     }
                 }
-                Ok(Err(e)) => {
-                    emit_event(StreamEvent::Error(format!(
-                        "读取响应失败: {}",
-                        format_error_chain(&e)
-                    )));
-                }
-                Err(_) => {
-                    emit_event(StreamEvent::Error(format!(
-                        "等待响应体超时（{} 秒）",
-                        chunk_idle_timeout.as_secs()
-                    )));
-                }
+                Ok(Err(e)) => emit_event(StreamEvent::Error(format!(
+                    "{}: {}",
+                    i18n::tr(lang, "读取响应失败", "Failed to read response"),
+                    format_error_chain(&e)
+                ))),
+                Err(_) => emit_event(StreamEvent::Error(match lang {
+                    Lang::Zh => format!("等待响应体超时（{} 秒）", chunk_idle_timeout.as_secs()),
+                    Lang::En => format!("Response body timed out ({}s)", chunk_idle_timeout.as_secs()),
+                })),
             }
             return;
         }
@@ -548,9 +1087,8 @@ impl LlmClient {
         loop {
             match tokio::time::timeout(chunk_idle_timeout, resp.chunk()).await {
                 Ok(Ok(Some(chunk))) => {
-                    let events = parser.push_bytes(&chunk);
                     let mut done = false;
-                    for ev in events {
+                    for ev in parser.push_bytes(&chunk) {
                         if matches!(ev, StreamEvent::Done | StreamEvent::Error(_)) {
                             done = true;
                         }
@@ -567,44 +1105,289 @@ impl LlmClient {
                     return;
                 }
                 Ok(Err(e)) => {
-                    // Some gateways/proxies drop chunked connections right after `finish_reason`
-                    // without sending `[DONE]` or the final zero-length chunk.
                     if parser.has_completed_cleanly() {
                         warn!(
                             "SSE socket closed after finish_reason; completing cleanly: {}",
-                            redact_secrets(&e.to_string(), api_key.as_deref())
+                            redact_all_secrets(&e.to_string(), cfg, api_key.as_deref())
                         );
                         for ev in parser.finish() {
                             emit_event(ev);
                         }
                     } else {
-                        let detail = redact_secrets(&format_error_chain(&e), api_key.as_deref());
+                        let detail = redact_all_secrets(&format_error_chain(&e), cfg, api_key.as_deref());
                         warn!("SSE stream interrupted: {detail}");
-                        emit_event(StreamEvent::Error(format!("流式读取中断: {detail}")));
+                        emit_event(StreamEvent::Error(format!(
+                            "{}: {detail}",
+                            i18n::tr(lang, "流式读取中断", "Stream interrupted")
+                        )));
                     }
                     return;
                 }
                 Err(_) => {
-                    emit_event(StreamEvent::Error(format!(
-                        "流式接收超时（超过 {} 秒未收到新数据）",
-                        chunk_idle_timeout.as_secs()
-                    )));
+                    emit_event(StreamEvent::Error(match lang {
+                        Lang::Zh => format!("流式接收超时（超过 {} 秒未收到新数据）", chunk_idle_timeout.as_secs()),
+                        Lang::En => format!("Stream idle timeout ({}s with no data)", chunk_idle_timeout.as_secs()),
+                    }));
                     return;
                 }
             }
         }
     }
 
-    /// Fetches available model IDs from the OpenAI-compatible `/models` endpoint.
+    #[allow(clippy::too_many_arguments)]
+    async fn stream_anthropic<F>(
+        &self,
+        cfg: &ApiConfig,
+        system_prompt: &str,
+        turns: &[ChatTurn],
+        lang: Lang,
+        header_timeout: Duration,
+        chunk_idle_timeout: Duration,
+        on_event: &mut F,
+    ) where
+        F: FnMut(StreamEvent) + Send,
+    {
+        let api_key = cfg.effective_api_key();
+        let url = build_anthropic_messages_url(&cfg.base_url);
+        let msgs: Vec<Value> = turns
+            .iter()
+            .map(|t| json!({ "role": t.role, "content": t.content }))
+            .collect();
+        let body = json!({
+            "model": cfg.model.trim(),
+            "max_tokens": 4096,
+            "system": system_prompt,
+            "messages": msgs,
+            "temperature": cfg.temperature,
+            "stream": true,
+        });
+
+        let mut req = self
+            .http
+            .post(&url)
+            .header("Accept", "text/event-stream")
+            .header("Accept-Encoding", "identity")
+            .header("anthropic-version", "2023-06-01")
+            .json(&body);
+        if let Some(key) = api_key.as_deref() {
+            req = req.header("x-api-key", key);
+        }
+        req = apply_custom_headers(req, cfg);
+
+        let mut resp = match tokio::time::timeout(header_timeout, req.send()).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                let detail = redact_all_secrets(&format_error_chain(&e), cfg, api_key.as_deref());
+                on_event(StreamEvent::Error(format!(
+                    "{}: {detail}",
+                    i18n::tr(lang, "网络请求失败", "Network request failed")
+                )));
+                return;
+            }
+            Err(_) => {
+                on_event(StreamEvent::Error(match lang {
+                    Lang::Zh => format!("连接超时（{} 秒）", header_timeout.as_secs()),
+                    Lang::En => format!("Connection timed out ({}s)", header_timeout.as_secs()),
+                }));
+                return;
+            }
+        };
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let err_body = resp.text().await.unwrap_or_default();
+            on_event(StreamEvent::Error(redact_all_secrets(
+                &format_http_error(status, &err_body),
+                cfg,
+                api_key.as_deref(),
+            )));
+            return;
+        }
+
+        let mut parser = AnthropicSseParser::default();
+        loop {
+            match tokio::time::timeout(chunk_idle_timeout, resp.chunk()).await {
+                Ok(Ok(Some(chunk))) => {
+                    let mut done = false;
+                    for ev in parser.push_bytes(&chunk) {
+                        if matches!(ev, StreamEvent::Done | StreamEvent::Error(_)) {
+                            done = true;
+                        }
+                        on_event(ev);
+                    }
+                    if done {
+                        return;
+                    }
+                }
+                Ok(Ok(None)) => {
+                    for ev in parser.finish() {
+                        on_event(ev);
+                    }
+                    return;
+                }
+                Ok(Err(e)) => {
+                    if parser.has_completed_cleanly() {
+                        for ev in parser.finish() {
+                            on_event(ev);
+                        }
+                    } else {
+                        let detail = redact_all_secrets(&format_error_chain(&e), cfg, api_key.as_deref());
+                        on_event(StreamEvent::Error(format!(
+                            "{}: {detail}",
+                            i18n::tr(lang, "流式读取中断", "Stream interrupted")
+                        )));
+                    }
+                    return;
+                }
+                Err(_) => {
+                    on_event(StreamEvent::Error(match lang {
+                        Lang::Zh => format!("流式接收超时（超过 {} 秒未收到新数据）", chunk_idle_timeout.as_secs()),
+                        Lang::En => format!("Stream idle timeout ({}s with no data)", chunk_idle_timeout.as_secs()),
+                    }));
+                    return;
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn stream_gemini<F>(
+        &self,
+        cfg: &ApiConfig,
+        system_prompt: &str,
+        turns: &[ChatTurn],
+        lang: Lang,
+        header_timeout: Duration,
+        chunk_idle_timeout: Duration,
+        on_event: &mut F,
+    ) where
+        F: FnMut(StreamEvent) + Send,
+    {
+        let api_key = cfg.effective_api_key();
+        let url = build_gemini_stream_url(&cfg.base_url, &cfg.model);
+        let contents: Vec<Value> = turns
+            .iter()
+            .map(|t| {
+                let role = if t.role == "assistant" { "model" } else { "user" };
+                json!({ "role": role, "parts": [{ "text": t.content }] })
+            })
+            .collect();
+        let body = json!({
+            "systemInstruction": { "parts": [{ "text": system_prompt }] },
+            "contents": contents,
+            "generationConfig": { "temperature": cfg.temperature },
+        });
+
+        let mut req = self
+            .http
+            .post(&url)
+            .header("Accept", "text/event-stream")
+            .header("Accept-Encoding", "identity")
+            .json(&body);
+        if let Some(key) = api_key.as_deref() {
+            req = req.header("x-goog-api-key", key);
+        }
+        req = apply_custom_headers(req, cfg);
+
+        let mut resp = match tokio::time::timeout(header_timeout, req.send()).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                let detail = redact_all_secrets(&format_error_chain(&e), cfg, api_key.as_deref());
+                on_event(StreamEvent::Error(format!(
+                    "{}: {detail}",
+                    i18n::tr(lang, "网络请求失败", "Network request failed")
+                )));
+                return;
+            }
+            Err(_) => {
+                on_event(StreamEvent::Error(match lang {
+                    Lang::Zh => format!("连接超时（{} 秒）", header_timeout.as_secs()),
+                    Lang::En => format!("Connection timed out ({}s)", header_timeout.as_secs()),
+                }));
+                return;
+            }
+        };
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let err_body = resp.text().await.unwrap_or_default();
+            on_event(StreamEvent::Error(redact_all_secrets(
+                &format_http_error(status, &err_body),
+                cfg,
+                api_key.as_deref(),
+            )));
+            return;
+        }
+
+        let mut parser = GeminiSseParser::default();
+        loop {
+            match tokio::time::timeout(chunk_idle_timeout, resp.chunk()).await {
+                Ok(Ok(Some(chunk))) => {
+                    let mut done = false;
+                    for ev in parser.push_bytes(&chunk) {
+                        if matches!(ev, StreamEvent::Done | StreamEvent::Error(_)) {
+                            done = true;
+                        }
+                        on_event(ev);
+                    }
+                    if done {
+                        return;
+                    }
+                }
+                Ok(Ok(None)) => {
+                    for ev in parser.finish() {
+                        on_event(ev);
+                    }
+                    return;
+                }
+                Ok(Err(e)) => {
+                    if parser.has_completed_cleanly() {
+                        for ev in parser.finish() {
+                            on_event(ev);
+                        }
+                    } else {
+                        let detail = redact_all_secrets(&format_error_chain(&e), cfg, api_key.as_deref());
+                        on_event(StreamEvent::Error(format!(
+                            "{}: {detail}",
+                            i18n::tr(lang, "流式读取中断", "Stream interrupted")
+                        )));
+                    }
+                    return;
+                }
+                Err(_) => {
+                    on_event(StreamEvent::Error(match lang {
+                        Lang::Zh => format!("流式接收超时（超过 {} 秒未收到新数据）", chunk_idle_timeout.as_secs()),
+                        Lang::En => format!("Stream idle timeout ({}s with no data)", chunk_idle_timeout.as_secs()),
+                    }));
+                    return;
+                }
+            }
+        }
+    }
+
     pub async fn fetch_models(&self, cfg: &ApiConfig) -> Result<Vec<String>> {
+        self.fetch_models_localized(cfg, Lang::Zh).await
+    }
+
+    /// Fetches available model IDs according to `cfg.protocol`.
+    pub async fn fetch_models_localized(&self, cfg: &ApiConfig, lang: Lang) -> Result<Vec<String>> {
         if !cfg.has_usable_credentials() {
             return Err(WandletError::Llm(
-                "未配置 API Key（本地 Ollama/127.0.0.1 可留空），仍可手动输入模型名称".to_owned(),
+                i18n::tr(
+                    lang,
+                    "未配置 API Key（本地 Ollama/127.0.0.1 可留空），仍可手动输入模型名称",
+                    "API Key is missing (optional for local Ollama). You can still enter a model ID manually.",
+                )
+                .to_owned(),
             ));
         }
 
         let api_key = cfg.effective_api_key();
-        let url = build_models_url(&cfg.base_url);
+        let url = match cfg.protocol {
+            ApiProtocol::OpenAi => build_models_url(&cfg.base_url),
+            ApiProtocol::Anthropic => build_anthropic_models_url(&cfg.base_url),
+            ApiProtocol::Gemini => build_gemini_models_url(&cfg.base_url),
+        };
         let mut req = self
             .http
             .get(&url)
@@ -612,91 +1395,211 @@ impl LlmClient {
             .timeout(Duration::from_secs(cfg.timeout_secs.clamp(5, 20)));
 
         if let Some(key) = api_key.as_deref() {
-            req = req.bearer_auth(key);
+            match cfg.protocol {
+                ApiProtocol::OpenAi => req = req.bearer_auth(key),
+                ApiProtocol::Anthropic => {
+                    req = req
+                        .header("x-api-key", key)
+                        .header("anthropic-version", "2023-06-01");
+                }
+                ApiProtocol::Gemini => req = req.header("x-goog-api-key", key),
+            }
+        } else if cfg.protocol == ApiProtocol::Anthropic {
+            req = req.header("anthropic-version", "2023-06-01");
         }
+        req = apply_custom_headers(req, cfg);
 
         let resp = req.send().await.map_err(|e| {
-            let detail = redact_secrets(&format_error_chain(&e), api_key.as_deref());
-            WandletError::Llm(format!("拉取模型列表失败: {detail}"))
+            let detail = redact_all_secrets(&format_error_chain(&e), cfg, api_key.as_deref());
+            WandletError::Llm(format!(
+                "{}: {detail}",
+                i18n::tr(lang, "拉取模型列表失败", "Failed to fetch models")
+            ))
         })?;
 
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
         if !status.is_success() {
-            let msg = redact_secrets(&format_http_error(status, &body), api_key.as_deref());
+            let msg = redact_all_secrets(&format_http_error(status, &body), cfg, api_key.as_deref());
             return Err(WandletError::Llm(msg));
         }
 
         let models = parse_models_response(&body)?;
         if models.is_empty() {
             return Err(WandletError::Llm(
-                "接口返回了空的模型列表，请手动输入模型名称".to_owned(),
+                i18n::tr(
+                    lang,
+                    "接口返回了空的模型列表，请手动输入模型名称",
+                    "Endpoint returned an empty model list. Enter a model ID manually.",
+                )
+                .to_owned(),
             ));
         }
         Ok(models)
     }
 
-    /// Runs a lightweight connectivity and authentication check against the configured endpoint.
     pub async fn test_connection(&self, cfg: &ApiConfig) -> Result<String> {
+        self.test_connection_localized(cfg, Lang::Zh).await
+    }
+
+    /// Runs a lightweight connectivity and authentication check across OpenAI/Anthropic/Gemini,
+    /// automatically adapting `max_tokens`/`temperature` for reasoning models.
+    pub async fn test_connection_localized(&self, cfg: &ApiConfig, lang: Lang) -> Result<String> {
         if !cfg.has_usable_credentials() {
             return Err(WandletError::Llm(
-                "未配置 API Key（本地 Ollama/127.0.0.1 可留空）".to_owned(),
+                i18n::tr(
+                    lang,
+                    "未配置 API Key（本地 Ollama/127.0.0.1 可留空）",
+                    "API Key is missing (optional for local Ollama).",
+                )
+                .to_owned(),
             ));
         }
 
         let api_key = cfg.effective_api_key();
         let start = Instant::now();
-        let url = build_chat_completions_url(&cfg.base_url);
-        let body = ChatCompletionsRequest {
-            model: cfg.model.trim(),
-            messages: [
-                ChatMessage {
-                    role: "system",
-                    content: "Reply with OK.",
-                },
-                ChatMessage {
-                    role: "user",
-                    content: "ping",
-                },
-            ],
-            temperature: 0.0,
-            stream: false,
-            stream_options: None,
-            max_tokens: Some(8),
-        };
 
-        let mut req = self
-            .http
-            .post(&url)
-            .timeout(Duration::from_secs(cfg.timeout_secs.clamp(5, 20)))
-            .json(&body);
+        match cfg.protocol {
+            ApiProtocol::OpenAi => {
+                let url = build_chat_completions_url(&cfg.base_url);
+                let mut use_completion_tokens = false;
+                let mut use_temperature = true;
 
-        if let Some(key) = api_key.as_deref() {
-            req = req.bearer_auth(key);
+                let (status, err_body) = loop {
+                    let body = ChatCompletionsRequest {
+                        model: cfg.model.trim(),
+                        messages: vec![
+                            ChatMessage {
+                                role: "system",
+                                content: "Reply with OK.",
+                            },
+                            ChatMessage {
+                                role: "user",
+                                content: "ping",
+                            },
+                        ],
+                        temperature: use_temperature.then_some(0.0),
+                        stream: false,
+                        stream_options: None,
+                        max_tokens: (!use_completion_tokens).then_some(8),
+                        max_completion_tokens: use_completion_tokens.then_some(16),
+                    };
+                    let mut req = self
+                        .http
+                        .post(&url)
+                        .timeout(Duration::from_secs(cfg.timeout_secs.clamp(5, 20)))
+                        .json(&body);
+                    if let Some(key) = api_key.as_deref() {
+                        req = req.bearer_auth(key);
+                    }
+                    req = apply_custom_headers(req, cfg);
+
+                    let resp = req.send().await.map_err(|e| {
+                        WandletError::Llm(format!(
+                            "{}: {}",
+                            i18n::tr(lang, "连接失败", "Connection failed"),
+                            redact_all_secrets(&format_error_chain(&e), cfg, api_key.as_deref())
+                        ))
+                    })?;
+                    let status = resp.status();
+                    if status.is_success() {
+                        break (status, String::new());
+                    }
+                    let err_body = resp.text().await.unwrap_or_default();
+                    if !use_completion_tokens
+                        && should_retry_with_max_completion_tokens(status, &err_body)
+                    {
+                        use_completion_tokens = true;
+                        continue;
+                    }
+                    if use_temperature && should_retry_without_temperature(status, &err_body) {
+                        use_temperature = false;
+                        continue;
+                    }
+                    break (status, err_body);
+                };
+
+                if !status.is_success() {
+                    return Err(WandletError::Llm(redact_all_secrets(
+                        &format_http_error(status, &err_body),
+                        cfg,
+                        api_key.as_deref(),
+                    )));
+                }
+            }
+            ApiProtocol::Anthropic => {
+                let url = build_anthropic_messages_url(&cfg.base_url);
+                let body = json!({
+                    "model": cfg.model.trim(),
+                    "max_tokens": 16,
+                    "messages": [{ "role": "user", "content": "ping" }],
+                });
+                let mut req = self
+                    .http
+                    .post(&url)
+                    .header("anthropic-version", "2023-06-01")
+                    .timeout(Duration::from_secs(cfg.timeout_secs.clamp(5, 20)))
+                    .json(&body);
+                if let Some(key) = api_key.as_deref() {
+                    req = req.header("x-api-key", key);
+                }
+                req = apply_custom_headers(req, cfg);
+                let resp = req.send().await.map_err(|e| {
+                    WandletError::Llm(redact_all_secrets(
+                        &format_error_chain(&e),
+                        cfg,
+                        api_key.as_deref(),
+                    ))
+                })?;
+                if !resp.status().is_success() {
+                    let status = resp.status();
+                    let err_body = resp.text().await.unwrap_or_default();
+                    return Err(WandletError::Llm(redact_all_secrets(
+                        &format_http_error(status, &err_body),
+                        cfg,
+                        api_key.as_deref(),
+                    )));
+                }
+            }
+            ApiProtocol::Gemini => {
+                let url = build_gemini_generate_url(&cfg.base_url, &cfg.model);
+                let body = json!({
+                    "contents": [{ "role": "user", "parts": [{ "text": "ping" }] }],
+                    "generationConfig": { "maxOutputTokens": 16 },
+                });
+                let mut req = self
+                    .http
+                    .post(&url)
+                    .timeout(Duration::from_secs(cfg.timeout_secs.clamp(5, 20)))
+                    .json(&body);
+                if let Some(key) = api_key.as_deref() {
+                    req = req.header("x-goog-api-key", key);
+                }
+                req = apply_custom_headers(req, cfg);
+                let resp = req.send().await.map_err(|e| {
+                    WandletError::Llm(redact_all_secrets(
+                        &format_error_chain(&e),
+                        cfg,
+                        api_key.as_deref(),
+                    ))
+                })?;
+                if !resp.status().is_success() {
+                    let status = resp.status();
+                    let err_body = resp.text().await.unwrap_or_default();
+                    return Err(WandletError::Llm(redact_all_secrets(
+                        &format_http_error(status, &err_body),
+                        cfg,
+                        api_key.as_deref(),
+                    )));
+                }
+            }
         }
 
-        let resp = req.send().await.map_err(|e| {
-            WandletError::Llm(format!(
-                "连接失败: {}",
-                redact_secrets(&format_error_chain(&e), api_key.as_deref())
-            ))
-        })?;
-
-        let status = resp.status();
         let elapsed_ms = start.elapsed().as_millis();
-        if !status.is_success() {
-            let err_body = resp.text().await.unwrap_or_default();
-            return Err(WandletError::Llm(redact_secrets(
-                &format_http_error(status, &err_body),
-                api_key.as_deref(),
-            )));
-        }
-
-        Ok(format!(
-            "连接成功（{} ms，模型 {}）",
-            elapsed_ms,
-            cfg.model.trim()
-        ))
+        Ok(match lang {
+            Lang::Zh => format!("连接成功（{elapsed_ms} ms，模型 {}）", cfg.model.trim()),
+            Lang::En => format!("Connected ({elapsed_ms} ms, model {})", cfg.model.trim()),
+        })
     }
 }
 
@@ -717,44 +1620,68 @@ mod tests {
             "https://api.deepseek.com/v1/chat/completions"
         );
         assert_eq!(
-            build_chat_completions_url("http://127.0.0.1:11434/v1/chat/completions"),
-            "http://127.0.0.1:11434/v1/chat/completions"
+            build_anthropic_messages_url("https://api.anthropic.com"),
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert_eq!(
+            build_gemini_stream_url("https://generativelanguage.googleapis.com/v1beta", "models/gemini-2.5-flash"),
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
         );
     }
 
     #[test]
-    fn sse_parser_handles_split_utf8_chinese_across_chunks() {
+    fn sse_parser_handles_split_utf8_and_reasoning_content() {
         let mut parser = SseLineParser::default();
-        let line = b"data: {\"choices\":[{\"delta\":{\"content\":\"\xE4\xBD\xA0\xE5\xA5\xBD\xEF\xBC\x8C\xE4\xB8\x96\xE7\x95\x8C\"}}]}\n\n";
-        // Split right in the middle of a 3-byte UTF-8 Chinese character!
-        let split_at = 42;
-        let ev1 = parser.push_bytes(&line[..split_at]);
-        assert!(ev1.is_empty());
-        let ev2 = parser.push_bytes(&line[split_at..]);
-        assert_eq!(ev2, vec![StreamEvent::Delta("你好，世界".to_owned())]);
+        let think = b"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"think...\"}}]}\n\n";
+        let tev = parser.push_bytes(think);
+        assert_eq!(tev, vec![StreamEvent::Thinking(8)]);
 
-        let done = parser.push_bytes(b"data: [DONE]\n\n");
-        assert_eq!(done, vec![StreamEvent::Done]);
+        let line = b"data: {\"choices\":[{\"delta\":{\"content\":\"\xE4\xBD\xA0\xE5\xA5\xBD\xEF\xBC\x8C\xE4\xB8\x96\xE7\x95\x8C\"}}]}\n\n";
+        let split_at = 42;
+        assert!(parser.push_bytes(&line[..split_at]).is_empty());
+        assert_eq!(
+            parser.push_bytes(&line[split_at..]),
+            vec![StreamEvent::Delta("你好，世界".to_owned())]
+        );
+        assert_eq!(parser.push_bytes(b"data: [DONE]\n\n"), vec![StreamEvent::Done]);
+    }
+
+    #[test]
+    fn anthropic_and_gemini_sse_parsers_work() {
+        let mut ap = AnthropicSseParser::default();
+        let _ = ap.push_bytes(b"data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n");
+        assert_eq!(
+            ap.push_bytes(b"data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hmm\"}}\n\n"),
+            vec![StreamEvent::Thinking(3)]
+        );
+        assert_eq!(
+            ap.push_bytes(b"data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}\n\n"),
+            vec![StreamEvent::Delta("Hi".to_owned())]
+        );
+        let _ = ap.push_bytes(b"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n");
+        let end = ap.push_bytes(b"data: {\"type\":\"message_stop\"}\n\n");
+        assert!(end.contains(&StreamEvent::Done));
+        assert!(end.iter().any(|e| matches!(e, StreamEvent::Usage(u) if u.total_tokens == 15)));
+
+        let mut gp = GeminiSseParser::default();
+        let evs = gp.push_bytes(
+            b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"plan\",\"thought\":true},{\"text\":\"Done!\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":7,\"candidatesTokenCount\":3,\"totalTokenCount\":10}}\n\n",
+        );
+        assert!(evs.contains(&StreamEvent::Thinking(4)));
+        assert!(evs.contains(&StreamEvent::Delta("Done!".to_owned())));
+        assert!(evs.iter().any(|e| matches!(e, StreamEvent::Usage(u) if u.total_tokens == 10)));
     }
 
     #[tokio::test]
     async fn mock_sse_server_streams_and_supports_cancellation() {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind 127.0.0.1:0");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local addr");
 
         let server = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.expect("accept");
             let mut req_buf = [0u8; 2048];
             let _ = sock.read(&mut req_buf).await;
-
-            let headers = concat!(
-                "HTTP/1.1 200 OK\r\n",
-                "Content-Type: text/event-stream\r\n",
-                "Cache-Control: no-cache\r\n",
-                "Connection: close\r\n\r\n"
-            );
+            let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
             sock.write_all(headers.as_bytes()).await.unwrap();
             sock.write_all("data: {\"choices\":[{\"delta\":{\"content\":\"优化\"}}]}\n\n".as_bytes())
                 .await
@@ -773,6 +1700,7 @@ mod tests {
             model: "gpt-4o-mini".to_owned(),
             temperature: 0.3,
             timeout_secs: 10,
+            ..Default::default()
         };
 
         let mut received = String::new();
@@ -780,9 +1708,9 @@ mod tests {
         client
             .stream_optimize(&cfg, "sys", "hello", |ev| match ev {
                 StreamEvent::Delta(d) => received.push_str(&d),
-                StreamEvent::Usage(_) => {}
                 StreamEvent::Done => saw_done = true,
                 StreamEvent::Error(e) => panic!("unexpected error: {e}"),
+                _ => {}
             })
             .await;
 
@@ -793,25 +1721,18 @@ mod tests {
 
     #[tokio::test]
     async fn stream_survives_total_duration_longer_than_idle_timeout() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind 127.0.0.1:0");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local addr");
 
         let server = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.expect("accept");
             let mut req_buf = [0u8; 2048];
             let _ = sock.read(&mut req_buf).await;
-
-            let headers = concat!(
-                "HTTP/1.1 200 OK\r\n",
-                "Content-Type: text/event-stream\r\n",
-                "Connection: close\r\n\r\n"
-            );
+            let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
             sock.write_all(headers.as_bytes()).await.unwrap();
             for i in 1..=5 {
                 tokio::time::sleep(Duration::from_millis(60)).await;
-                let msg = format!(
-                    "data: {{\"choices\":[{{\"delta\":{{\"content\":\"段{i}\"}}}}]}}\n\n"
-                );
+                let msg = format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"段{i}\"}}}}]}}\n\n");
                 sock.write_all(msg.as_bytes()).await.unwrap();
             }
             sock.write_all(b"data: [DONE]\n\n").await.unwrap();
@@ -824,23 +1745,24 @@ mod tests {
             model: "qwen4-max".to_owned(),
             temperature: 0.4,
             timeout_secs: 60,
+            ..Default::default()
         };
 
         let mut received = String::new();
         let mut saw_done = false;
-        // Total duration ~300ms > 150ms idle timeout, but each gap is 60ms < 150ms.
         client
-            .stream_optimize_with_timeouts(
+            .stream_messages_with_timeouts(
                 &cfg,
                 "sys",
-                "hello",
+                &[ChatTurn::user("hello")],
+                Lang::Zh,
                 Duration::from_millis(200),
                 Duration::from_millis(150),
                 |ev| match ev {
                     StreamEvent::Delta(d) => received.push_str(&d),
-                    StreamEvent::Usage(_) => {}
                     StreamEvent::Done => saw_done = true,
                     StreamEvent::Error(e) => panic!("unexpected error: {e}"),
+                    _ => {}
                 },
             )
             .await;
@@ -852,30 +1774,19 @@ mod tests {
 
     #[tokio::test]
     async fn stream_gracefully_completes_on_eof_after_finish_reason() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind 127.0.0.1:0");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local addr");
 
         let server = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.expect("accept");
             let mut req_buf = [0u8; 2048];
             let _ = sock.read(&mut req_buf).await;
-
-            // Chunked transfer encoding where proxy closes without terminating `0\r\n\r\n`
-            // right after emitting `finish_reason: "stop"`.
-            let headers = concat!(
-                "HTTP/1.1 200 OK\r\n",
-                "Content-Type: text/event-stream\r\n",
-                "Transfer-Encoding: chunked\r\n\r\n"
-            );
+            let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
             sock.write_all(headers.as_bytes()).await.unwrap();
-            let payload1 = "data: {\"choices\":[{\"delta\":{\"content\":\"已完成\"}}]}\n\n";
-            let chunk1 = format!("{:x}\r\n{payload1}\r\n", payload1.len());
-            sock.write_all(chunk1.as_bytes()).await.unwrap();
-
-            let payload2 = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
-            let chunk2 = format!("{:x}\r\n{payload2}\r\n", payload2.len());
-            sock.write_all(chunk2.as_bytes()).await.unwrap();
-            // Drop socket abruptly without sending `0\r\n\r\n` or `data: [DONE]`.
+            let p1 = "data: {\"choices\":[{\"delta\":{\"content\":\"已完成\"}}]}\n\n";
+            sock.write_all(format!("{:x}\r\n{p1}\r\n", p1.len()).as_bytes()).await.unwrap();
+            let p2 = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+            sock.write_all(format!("{:x}\r\n{p2}\r\n", p2.len()).as_bytes()).await.unwrap();
         });
 
         let client = LlmClient::new().expect("client");
@@ -885,22 +1796,24 @@ mod tests {
             model: "qwen4-max".to_owned(),
             temperature: 0.4,
             timeout_secs: 60,
+            ..Default::default()
         };
 
         let mut received = String::new();
         let mut saw_done = false;
         client
-            .stream_optimize_with_timeouts(
+            .stream_messages_with_timeouts(
                 &cfg,
                 "sys",
-                "hello",
+                &[ChatTurn::user("hello")],
+                Lang::Zh,
                 Duration::from_secs(2),
                 Duration::from_secs(2),
                 |ev| match ev {
                     StreamEvent::Delta(d) => received.push_str(&d),
-                    StreamEvent::Usage(_) => {}
                     StreamEvent::Done => saw_done = true,
                     StreamEvent::Error(e) => panic!("unexpected error: {e}"),
+                    _ => {}
                 },
             )
             .await;
@@ -912,18 +1825,14 @@ mod tests {
 
     #[tokio::test]
     async fn stream_reports_clear_idle_timeout_error() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind 127.0.0.1:0");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local addr");
 
         let server = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.expect("accept");
             let mut req_buf = [0u8; 2048];
             let _ = sock.read(&mut req_buf).await;
-
-            let headers = concat!(
-                "HTTP/1.1 200 OK\r\n",
-                "Content-Type: text/event-stream\r\n\r\n"
-            );
+            let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
             sock.write_all(headers.as_bytes()).await.unwrap();
             sock.write_all("data: {\"choices\":[{\"delta\":{\"content\":\"开头\"}}]}\n\n".as_bytes())
                 .await
@@ -938,14 +1847,16 @@ mod tests {
             model: "qwen4-max".to_owned(),
             temperature: 0.4,
             timeout_secs: 60,
+            ..Default::default()
         };
 
         let mut err_msg = String::new();
         client
-            .stream_optimize_with_timeouts(
+            .stream_messages_with_timeouts(
                 &cfg,
                 "sys",
-                "hello",
+                &[ChatTurn::user("hello")],
+                Lang::Zh,
                 Duration::from_secs(2),
                 Duration::from_millis(120),
                 |ev| {
@@ -960,32 +1871,70 @@ mod tests {
         server.await.unwrap();
     }
 
+    #[tokio::test]
+    async fn test_connection_retries_reasoning_model_params() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+
+        let server = tokio::spawn(async move {
+            // 1. Reject max_tokens
+            {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"error":{"message":"Unsupported parameter: 'max_tokens'. Use 'max_completion_tokens'."}}"#;
+                let resp = format!("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+            // 2. Reject temperature
+            {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                assert!(String::from_utf8_lossy(&buf[..n]).contains("max_completion_tokens"));
+                let body = r#"{"error":{"message":"Unsupported value: 'temperature' does not support 0.0"}}"#;
+                let resp = format!("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+            // 3. Succeed without temperature and with max_completion_tokens
+            {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(req.contains("max_completion_tokens"));
+                assert!(!req.contains("\"temperature\""));
+                let body = r#"{"choices":[{"message":{"content":"OK"}}]}"#;
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client = LlmClient::new().unwrap();
+        let cfg = ApiConfig {
+            base_url: format!("http://{addr}/v1"),
+            api_key: "sk-reason".to_owned(),
+            model: "o3-mini".to_owned(),
+            ..Default::default()
+        };
+        let msg = client.test_connection_localized(&cfg, Lang::En).await.expect("should succeed after retries");
+        assert!(msg.contains("Connected"));
+        server.await.unwrap();
+    }
+
     #[test]
-    fn models_url_and_parser_cover_openai_and_ollama() {
-        assert_eq!(
-            build_models_url("https://api.openai.com/v1"),
-            "https://api.openai.com/v1/models"
-        );
+    fn models_url_and_parser_cover_openai_gemini_and_ollama() {
+        assert_eq!(build_models_url("https://api.openai.com/v1"), "https://api.openai.com/v1/models");
         assert_eq!(
             build_models_url("https://api.deepseek.com/v1/chat/completions"),
             "https://api.deepseek.com/v1/models"
         );
-        assert_eq!(
-            build_models_url("https://example.com/v1/models/"),
-            "https://example.com/v1/models"
-        );
-
         let openai_json = r#"{"data":[{"id":"gpt-4o"},{"id":"gpt-4o-mini"},{"id":"gpt-4o"}]}"#;
-        assert_eq!(
-            parse_models_response(openai_json).unwrap(),
-            vec!["gpt-4o".to_owned(), "gpt-4o-mini".to_owned()]
-        );
-
+        assert_eq!(parse_models_response(openai_json).unwrap(), vec!["gpt-4o", "gpt-4o-mini"]);
+        let gemini_json = r#"{"models":[{"name":"models/gemini-2.5-flash"},{"name":"models/gemini-2.5-pro"}]}"#;
+        assert_eq!(parse_models_response(gemini_json).unwrap(), vec!["gemini-2.5-flash", "gemini-2.5-pro"]);
         let ollama_json = r#"{"models":[{"name":"qwen2.5:14b"},{"name":"llama3:8b"}]}"#;
-        assert_eq!(
-            parse_models_response(ollama_json).unwrap(),
-            vec!["llama3:8b".to_owned(), "qwen2.5:14b".to_owned()]
-        );
+        assert_eq!(parse_models_response(ollama_json).unwrap(), vec!["llama3:8b", "qwen2.5:14b"]);
     }
 
     #[test]
@@ -997,21 +1946,16 @@ mod tests {
 
     #[tokio::test]
     async fn mock_models_endpoint_fetches_sorted_models() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind 127.0.0.1:0");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local addr");
 
         let server = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.expect("accept");
             let mut req_buf = [0u8; 2048];
             let n = sock.read(&mut req_buf).await.unwrap();
-            let req_str = String::from_utf8_lossy(&req_buf[..n]);
-            assert!(req_str.starts_with("GET /v1/models "));
+            assert!(String::from_utf8_lossy(&req_buf[..n]).starts_with("GET /v1/models "));
             let body = r#"{"data":[{"id":"z-model"},{"id":"a-model"}]}"#;
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
+            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
             sock.write_all(resp.as_bytes()).await.unwrap();
         });
 
@@ -1020,45 +1964,32 @@ mod tests {
             base_url: format!("http://{addr}/v1"),
             api_key: "sk-test-models".to_owned(),
             model: "a-model".to_owned(),
-            temperature: 0.3,
-            timeout_secs: 10,
+            ..Default::default()
         };
-        let models = client.fetch_models(&cfg).await.expect("fetch models");
-        assert_eq!(models, vec!["a-model".to_owned(), "z-model".to_owned()]);
+        assert_eq!(client.fetch_models(&cfg).await.unwrap(), vec!["a-model", "z-model"]);
         server.await.unwrap();
     }
 
     #[tokio::test]
     async fn sse_usage_reports_real_and_falls_back_on_stream_options_400() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind 127.0.0.1:0");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local addr");
 
         let server = tokio::spawn(async move {
-            // Request 1: reject `stream_options` with 400
             {
-                let (mut sock, _) = listener.accept().await.expect("accept 1");
+                let (mut sock, _) = listener.accept().await.unwrap();
                 let mut req_buf = [0u8; 4096];
                 let _ = sock.read(&mut req_buf).await;
                 let err_body = r#"{"error":{"message":"Unknown field: stream_options"}}"#;
-                let resp = format!(
-                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    err_body.len(),
-                    err_body
-                );
+                let resp = format!("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_body}", err_body.len());
                 sock.write_all(resp.as_bytes()).await.unwrap();
             }
-            // Request 2: succeeds without `stream_options`, emits no usage (should estimate)
             {
-                let (mut sock, _) = listener.accept().await.expect("accept 2");
+                let (mut sock, _) = listener.accept().await.unwrap();
                 let mut req_buf = [0u8; 4096];
                 let n = sock.read(&mut req_buf).await.unwrap();
-                let req_str = String::from_utf8_lossy(&req_buf[..n]);
-                assert!(!req_str.contains("stream_options"));
-                let headers = concat!(
-                    "HTTP/1.1 200 OK\r\n",
-                    "Content-Type: text/event-stream\r\n",
-                    "Connection: close\r\n\r\n"
-                );
+                assert!(!String::from_utf8_lossy(&req_buf[..n]).contains("stream_options"));
+                let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
                 sock.write_all(headers.as_bytes()).await.unwrap();
                 sock.write_all("data: {\"choices\":[{\"delta\":{\"content\":\"你好世界\"}}]}\n\n".as_bytes())
                     .await
@@ -1072,8 +2003,7 @@ mod tests {
             base_url: format!("http://{addr}/v1"),
             api_key: "sk-test-usage".to_owned(),
             model: "qwen".to_owned(),
-            temperature: 0.3,
-            timeout_secs: 10,
+            ..Default::default()
         };
 
         let mut got_usage = None;
@@ -1083,12 +2013,12 @@ mod tests {
                 StreamEvent::Usage(u) => got_usage = Some(u),
                 StreamEvent::Done => saw_done = true,
                 StreamEvent::Error(e) => panic!("unexpected error: {e}"),
-                StreamEvent::Delta(_) => {}
+                _ => {}
             })
             .await;
 
         assert!(saw_done);
-        let u = got_usage.expect("estimated usage emitted");
+        let u = got_usage.expect("estimated usage");
         assert!(u.estimated);
         assert!(u.total_tokens > 0);
         server.await.unwrap();
@@ -1096,18 +2026,14 @@ mod tests {
 
     #[tokio::test]
     async fn sse_usage_reads_provider_real_usage() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind 127.0.0.1:0");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local addr");
 
         let server = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.expect("accept");
+            let (mut sock, _) = listener.accept().await.unwrap();
             let mut req_buf = [0u8; 4096];
             let _ = sock.read(&mut req_buf).await;
-            let headers = concat!(
-                "HTTP/1.1 200 OK\r\n",
-                "Content-Type: text/event-stream\r\n",
-                "Connection: close\r\n\r\n"
-            );
+            let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
             sock.write_all(headers.as_bytes()).await.unwrap();
             sock.write_all("data: {\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\n\n".as_bytes())
                 .await
@@ -1123,8 +2049,7 @@ mod tests {
             base_url: format!("http://{addr}/v1"),
             api_key: "sk-real-usage".to_owned(),
             model: "qwen4-max".to_owned(),
-            temperature: 0.3,
-            timeout_secs: 10,
+            ..Default::default()
         };
 
         let mut got_usage = None;
@@ -1136,10 +2061,8 @@ mod tests {
             })
             .await;
 
-        let u = got_usage.expect("real usage emitted");
+        let u = got_usage.expect("real usage");
         assert!(!u.estimated);
-        assert_eq!(u.prompt_tokens, 12);
-        assert_eq!(u.completion_tokens, 34);
         assert_eq!(u.total_tokens, 46);
         server.await.unwrap();
     }

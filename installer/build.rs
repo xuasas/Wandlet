@@ -52,9 +52,28 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/setup.manifest");
     println!("cargo:rerun-if-changed=assets/setup.rc");
     println!("cargo:rerun-if-changed=assets/wandlet.ico");
+    println!("cargo:rerun-if-changed=../src/ui/wand_icon_sdf.rs");
+    println!("cargo:rerun-if-changed=../Cargo.toml");
     println!("cargo:rerun-if-changed=../target/release/wandlet.exe");
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let parent_cargo = manifest_dir.join("..").join("Cargo.toml");
+    if let Ok(raw) = std::fs::read_to_string(&parent_cargo) {
+        let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_default();
+        if let Some(parent_ver) = raw
+            .lines()
+            .take(12)
+            .find_map(|l| l.trim().strip_prefix("version"))
+            .and_then(|rest| rest.trim_start().strip_prefix('='))
+            .map(|v| v.trim().trim_matches('"'))
+            && !parent_ver.is_empty()
+            && parent_ver != pkg_ver
+        {
+            println!(
+                "cargo:warning=installer version ({pkg_ver}) differs from parent crate version ({parent_ver})"
+            );
+        }
+    }
     let payload = manifest_dir
         .join("..")
         .join("target")

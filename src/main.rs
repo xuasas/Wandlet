@@ -11,9 +11,20 @@ use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, HWND_BROADCAST, MB_ICONINFORMATION, MB_OK, MessageBoxW, PostMessageW,
 };
-use windows::core::w;
 
-use wandlet::{app, config, text_bridge, ui, win_util};
+use wandlet::{app, config, i18n, text_bridge, ui, win_util};
+
+const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
+
+fn rotate_log_if_needed(path: &PathBuf) {
+    if let Ok(meta) = std::fs::metadata(path)
+        && meta.len() > MAX_LOG_BYTES
+    {
+        let backup = path.with_extension("log.1");
+        let _ = std::fs::remove_file(&backup);
+        let _ = std::fs::rename(path, &backup);
+    }
+}
 
 fn init_logging() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
@@ -26,6 +37,7 @@ fn init_logging() {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
+        rotate_log_if_needed(&path);
         if let Ok(file) = OpenOptions::new().create(true).append(true).open(&path) {
             let _ = tracing_subscriber::fmt()
                 .with_env_filter(filter)
@@ -132,12 +144,18 @@ fn main() {
     let cfg = match config::load_or_create(&cfg_path) {
         Ok(c) => c,
         Err(e) => {
-            let msg = win_util::to_wide_null(&format!("加载配置失败：{e}\n将使用默认配置启动。"));
+            let lang = i18n::detect_system_lang();
+            let body = match lang {
+                i18n::Lang::Zh => format!("加载配置失败：{e}\n将使用默认配置启动。"),
+                i18n::Lang::En => format!("Failed to load config: {e}\nStarting with defaults."),
+            };
+            let msg = win_util::to_wide_null(&body);
+            let title = win_util::to_wide_null(i18n::tr(lang, "Wandlet 配置提示", "Wandlet Config Notice"));
             unsafe {
                 MessageBoxW(
                     None,
                     windows::core::PCWSTR(msg.as_ptr()),
-                    w!("Wandlet 配置提示"),
+                    windows::core::PCWSTR(title.as_ptr()),
                     MB_OK | MB_ICONINFORMATION,
                 );
             }

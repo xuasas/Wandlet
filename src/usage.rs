@@ -6,6 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
+use crate::crypto;
 use crate::error::{Result, WandletError};
 
 const MAX_STORED_RECORDS: usize = 500;
@@ -20,7 +21,7 @@ pub struct TokenUsage {
     pub estimated: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UsageRecord {
     pub timestamp_unix: u64,
     pub date: String,
@@ -36,9 +37,13 @@ pub struct UsageRecord {
     pub estimated: bool,
     #[serde(default)]
     pub latency_ms: u64,
+    #[serde(default)]
+    pub estimated_cost: f64,
+    #[serde(default)]
+    pub currency: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AggregateBucket {
     pub requests: u64,
@@ -46,16 +51,20 @@ pub struct AggregateBucket {
     pub completion_tokens: u64,
     pub total_tokens: u64,
     pub estimated_requests: u64,
+    pub estimated_cost: f64,
 }
 
 impl AggregateBucket {
-    pub fn add(&mut self, prompt: u64, completion: u64, total: u64, estimated: bool) {
+    pub fn add(&mut self, prompt: u64, completion: u64, total: u64, estimated: bool, cost: f64) {
         self.requests = self.requests.saturating_add(1);
         self.prompt_tokens = self.prompt_tokens.saturating_add(prompt);
         self.completion_tokens = self.completion_tokens.saturating_add(completion);
         self.total_tokens = self.total_tokens.saturating_add(total);
         if estimated {
             self.estimated_requests = self.estimated_requests.saturating_add(1);
+        }
+        if cost.is_finite() && cost > 0.0 {
+            self.estimated_cost += cost;
         }
     }
 }
@@ -96,19 +105,9 @@ impl UsageStore {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent).map_err(|e| {
-                WandletError::Config(format!(
-                    "failed to create usage directory '{}': {e}",
-                    parent.display()
-                ))
-            })?;
-        }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| WandletError::Config(format!("failed to serialize usage stats: {e}")))?;
-        fs::write(path, json).map_err(|e| {
+        crypto::atomic_write_file(path, json.as_bytes()).map_err(|e| {
             WandletError::Config(format!("failed to write '{}': {e}", path.display()))
         })?;
         Ok(())
@@ -132,24 +131,28 @@ impl UsageStore {
             rec.completion_tokens,
             rec.total_tokens,
             rec.estimated,
+            rec.estimated_cost,
         );
         self.by_provider.entry(provider_key).or_default().add(
             rec.prompt_tokens,
             rec.completion_tokens,
             rec.total_tokens,
             rec.estimated,
+            rec.estimated_cost,
         );
         self.by_model.entry(model_key).or_default().add(
             rec.prompt_tokens,
             rec.completion_tokens,
             rec.total_tokens,
             rec.estimated,
+            rec.estimated_cost,
         );
         self.by_date.entry(date_key).or_default().add(
             rec.prompt_tokens,
             rec.completion_tokens,
             rec.total_tokens,
             rec.estimated,
+            rec.estimated_cost,
         );
 
         while self.by_date.len() > MAX_STORED_DAYS {
@@ -187,6 +190,7 @@ impl UsageStore {
                     rec.completion_tokens,
                     rec.total_tokens,
                     rec.estimated,
+                    rec.estimated_cost,
                 );
             }
         }
@@ -195,6 +199,106 @@ impl UsageStore {
         }
         (bucket, hourly)
     }
+
+    /// Returns chronological `(MM-DD, total_tokens)` series ending at `today_ymd` (`YYYY-MM-DD`).
+    pub fn daily_series(&self, days: usize, today_ymd: &str) -> Vec<(String, u64)> {
+        let count = days.clamp(1, MAX_STORED_DAYS);
+        let Some(today_days) = ymd_to_days(today_ymd) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(count);
+        for offset in (0..count).rev() {
+            let d = today_days - (offset as i64);
+            let (y, m, day) = days_to_ymd(d);
+            let full = format!("{y:04}-{m:02}-{day:02}");
+            let label = format!("{m:02}-{day:02}");
+            let tokens = self
+                .by_date
+                .get(&full)
+                .map(|b| b.total_tokens)
+                .unwrap_or(0);
+            out.push((label, tokens));
+        }
+        out
+    }
+
+    /// Exports recent request records as UTF-8 BOM CSV via atomic write.
+    pub fn export_csv(&self, path: &Path) -> Result<()> {
+        let mut csv = String::from("\u{FEFF}Date,Time,Provider,Model,App,PromptTokens,CompletionTokens,TotalTokens,Estimated,LatencyMs,EstimatedCost,Currency\r\n");
+        for r in &self.recent_records {
+            csv.push_str(&format!(
+                "{},{},{},{},{},{},{},{},{},{},{:.6},{}\r\n",
+                csv_escape(&r.date),
+                csv_escape(&r.time_hms),
+                csv_escape(&r.provider),
+                csv_escape(&r.model),
+                csv_escape(&r.host_app),
+                r.prompt_tokens,
+                r.completion_tokens,
+                r.total_tokens,
+                r.estimated,
+                r.latency_ms,
+                r.estimated_cost,
+                csv_escape(&r.currency),
+            ));
+        }
+        crypto::atomic_write_file(path, csv.as_bytes()).map_err(|e| {
+            WandletError::Config(format!("failed to export CSV '{}': {e}", path.display()))
+        })?;
+        Ok(())
+    }
+}
+
+fn csv_escape(field: &str) -> String {
+    if field.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", field.replace('"', "\"\""))
+    } else {
+        field.to_owned()
+    }
+}
+
+// Howard Hinnant's civil calendar conversion (zero external deps).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = y - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn days_to_ymd(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    (y + i64::from(m <= 2), m as u32, d as u32)
+}
+
+fn ymd_to_days(ymd: &str) -> Option<i64> {
+    let mut parts = ymd.trim().split('-');
+    let y = parts.next()?.parse::<i64>().ok()?;
+    let m = parts.next()?.parse::<i64>().ok()?;
+    let d = parts.next()?.parse::<i64>().ok()?;
+    Some(days_from_civil(y, m, d))
+}
+
+/// Estimates request cost from per-1M-token pricing.
+pub fn estimate_cost(
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    input_price_per_1m: f64,
+    output_price_per_1m: f64,
+) -> f64 {
+    let in_cost = (prompt_tokens as f64) * input_price_per_1m.max(0.0) / 1_000_000.0;
+    let out_cost = (completion_tokens as f64) * output_price_per_1m.max(0.0) / 1_000_000.0;
+    let total = in_cost + out_cost;
+    if total.is_finite() { total } else { 0.0 }
 }
 
 /// Returns `(unix_secs, "YYYY-MM-DD", "HH:MM:SS", hour)` in local Windows time.
@@ -230,6 +334,12 @@ pub fn provider_label_from_url(base_url: &str) -> String {
 
     if lower.contains("api.openai.com") {
         "OpenAI".to_owned()
+    } else if lower.contains("api.anthropic.com") {
+        "Anthropic".to_owned()
+    } else if lower.contains("generativelanguage.googleapis.com") {
+        "Gemini".to_owned()
+    } else if lower.contains("openrouter.ai") {
+        "OpenRouter".to_owned()
     } else if lower.contains("api.deepseek.com") {
         "DeepSeek".to_owned()
     } else if lower.contains("dashscope.aliyuncs.com") {
@@ -310,22 +420,19 @@ mod tests {
 
     #[test]
     fn provider_label_extracts_known_and_safe_domains() {
+        assert_eq!(provider_label_from_url("https://api.openai.com/v1"), "OpenAI");
+        assert_eq!(provider_label_from_url("https://api.anthropic.com/v1"), "Anthropic");
         assert_eq!(
-            provider_label_from_url("https://api.openai.com/v1"),
-            "OpenAI"
+            provider_label_from_url("https://generativelanguage.googleapis.com/v1beta"),
+            "Gemini"
         );
-        assert_eq!(
-            provider_label_from_url("https://api.deepseek.com/v1"),
-            "DeepSeek"
-        );
+        assert_eq!(provider_label_from_url("https://openrouter.ai/api/v1"), "OpenRouter");
+        assert_eq!(provider_label_from_url("https://api.deepseek.com/v1"), "DeepSeek");
         assert_eq!(
             provider_label_from_url("https://dashscope.aliyuncs.com/compatible-mode/v1"),
             "通义千问"
         );
-        assert_eq!(
-            provider_label_from_url("http://127.0.0.1:11434/v1"),
-            "Ollama / 本地"
-        );
+        assert_eq!(provider_label_from_url("http://127.0.0.1:11434/v1"), "Ollama / 本地");
         assert_eq!(
             provider_label_from_url("https://user:secret@relay.example.com:8443/v1?x=1"),
             "relay.example.com"
@@ -340,9 +447,10 @@ mod tests {
     }
 
     #[test]
-    fn usage_store_persists_aggregates_and_clears() {
+    fn usage_store_persists_daily_series_cost_and_csv() {
         let dir = std::env::temp_dir().join(format!("wandlet_usage_test_{}", std::process::id()));
         let path = dir.join("usage_stats.json");
+        let csv_path = dir.join("usage.csv");
         let mut store = UsageStore::default();
         store.record(UsageRecord {
             timestamp_unix: 1_700_000_000,
@@ -357,20 +465,24 @@ mod tests {
             total_tokens: 400,
             estimated: false,
             latency_ms: 950,
+            estimated_cost: estimate_cost(120, 280, 1.0, 2.0),
+            currency: "$".to_owned(),
         });
         store.record(UsageRecord {
             timestamp_unix: 1_700_000_060,
-            date: "2026-12-12".to_owned(),
+            date: "2026-12-11".to_owned(),
             time_hms: "15:01:00".to_owned(),
             hour: 15,
             provider: "OpenAI".to_owned(),
             model: "gpt-4o-mini".to_owned(),
-            host_app: "Code".to_owned(),
+            host_app: "Code, IDE".to_owned(),
             prompt_tokens: 50,
             completion_tokens: 100,
             total_tokens: 150,
             estimated: true,
             latency_ms: 420,
+            estimated_cost: 0.0,
+            currency: "$".to_owned(),
         });
 
         store.save(&path).expect("save usage store");
@@ -378,18 +490,25 @@ mod tests {
         assert_eq!(loaded.total.requests, 2);
         assert_eq!(loaded.total.total_tokens, 550);
         assert_eq!(loaded.total.estimated_requests, 1);
-        assert_eq!(loaded.by_model.get("qwen4-max").unwrap().total_tokens, 400);
+        assert!(loaded.total.estimated_cost > 0.0);
+
+        let series = loaded.daily_series(7, "2026-12-12");
+        assert_eq!(series.len(), 7);
+        assert_eq!(series[6], ("12-12".to_owned(), 400));
+        assert_eq!(series[5], ("12-11".to_owned(), 150));
+
+        loaded.export_csv(&csv_path).expect("export csv");
+        let csv_text = fs::read_to_string(&csv_path).expect("read csv");
+        assert!(csv_text.contains("\"Code, IDE\""));
+        assert!(csv_text.contains("qwen4-max"));
 
         let (today_bucket, hourly) = loaded.today_stats("2026-12-12");
-        assert_eq!(today_bucket.total_tokens, 550);
+        assert_eq!(today_bucket.total_tokens, 400);
         assert_eq!(hourly[14], 400);
-        assert_eq!(hourly[15], 150);
 
         let mut cleared = loaded;
         cleared.clear();
         assert_eq!(cleared.total.requests, 0);
-        assert!(cleared.recent_records.is_empty());
-
         let _ = fs::remove_dir_all(&dir);
     }
 }

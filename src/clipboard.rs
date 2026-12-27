@@ -4,8 +4,7 @@ use std::ptr;
 use std::thread;
 use std::time::Duration;
 
-use windows::Win32::Foundation::HANDLE;
-use windows::Win32::Foundation::HGLOBAL;
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardFormatNameW,
     GetClipboardSequenceNumber, OpenClipboard, SetClipboardData,
@@ -255,6 +254,9 @@ fn set_hglobal_data(fmt: u32, bytes: &[u8]) -> Result<()> {
     // SAFETY: Locking freshly allocated `hmem`.
     let dst = unsafe { GlobalLock(hmem) };
     if dst.is_null() {
+        unsafe {
+            let _ = GlobalFree(Some(hmem));
+        }
         return Err(WandletError::Clipboard("GlobalLock 返回空指针".to_owned()));
     }
     if !bytes.is_empty() {
@@ -269,10 +271,16 @@ fn set_hglobal_data(fmt: u32, bytes: &[u8]) -> Result<()> {
     }
 
     // SAFETY: Clipboard lock is held; ownership transfers to the OS upon success.
-    unsafe { SetClipboardData(fmt, Some(HANDLE(hmem.0))) }.map_err(|e| WandletError::Win32 {
-        context: "SetClipboardData",
-        source: e,
-    })?;
+    // On failure, we still own `hmem` and must free it.
+    if let Err(e) = unsafe { SetClipboardData(fmt, Some(HANDLE(hmem.0))) } {
+        unsafe {
+            let _ = GlobalFree(Some(hmem));
+        }
+        return Err(WandletError::Win32 {
+            context: "SetClipboardData",
+            source: e,
+        });
+    }
     Ok(())
 }
 

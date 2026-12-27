@@ -14,7 +14,10 @@ use std::ptr;
 use std::thread;
 use std::time::Duration;
 
-use windows::Win32::Foundation::{COLORREF, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+#[path = "../../src/ui/wand_icon_sdf.rs"]
+mod wand_icon_sdf;
+
+use windows::Win32::Foundation::{COLORREF, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -25,9 +28,10 @@ use windows::Win32::Graphics::Gdi::{
     CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen,
     CreateSolidBrush, DIB_RGB_COLORS, DEFAULT_CHARSET, DEFAULT_QUALITY, DT_CENTER,
     DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject,
-    DrawTextW, EndPaint, FF_SWISS, FW_NORMAL, FW_SEMIBOLD, FillRect, HBRUSH, HFONT,
-    InvalidateRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RoundRect, SRCCOPY, SelectObject,
-    SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
+    DrawTextW, EndPaint, FF_SWISS, FW_NORMAL, FW_SEMIBOLD, FillRect, GetMonitorInfoW, HBRUSH,
+    HFONT, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RoundRect, SRCCOPY, SelectObject, SetBkColor,
+    SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
@@ -39,29 +43,30 @@ use windows::Win32::System::Registry::{
     RegDeleteTreeW, RegGetValueW, RegSetKeyValueW,
 };
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, EM_SETMARGINS, ODS_SELECTED, WM_MOUSELEAVE};
-use windows::Win32::UI::HiDpi::GetDpiForSystem;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE, VK_RETURN,
 };
 use windows::Win32::UI::Shell::{
-    BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, DefSubclassProc, FOLDERID_Desktop,
-    FOLDERID_Programs, IShellLinkW, KF_FLAG_DEFAULT, RemoveWindowSubclass, SHBrowseForFolderW,
-    SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify, SHGetKnownFolderPath, SHGetPathFromIDListW,
+    DefSubclassProc, FOLDERID_Desktop, FOLDERID_Programs, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS,
+    FileOpenDialog, IFileOpenDialog, IShellLinkW, KF_FLAG_DEFAULT, RemoveWindowSubclass,
+    SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify, SHGetKnownFolderPath, SIGDN_FILESYSPATH,
     ShellExecuteW, ShellLink, SetWindowSubclass,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, BS_OWNERDRAW, CreateIconIndirect, CreateWindowExW, DI_NORMAL,
     DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, DrawIconEx, ES_AUTOHSCROLL,
-    GWLP_USERDATA, GetClientRect, GetMessageW, GetPropW, GetSystemMetrics, GetWindowLongPtrW,
-    GetWindowTextLengthW, GetWindowTextW, HICON, HMENU, ICON_BIG, ICON_SMALL, ICONINFO, IDC_ARROW,
-    IDC_HAND, IDYES, LoadCursorW, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK,
-    MB_YESNO, MSG, MessageBoxW, PostQuitMessage, RegisterClassExW, RemovePropW, SM_CXSCREEN,
-    SM_CYSCREEN, SW_SHOW, SW_SHOWNORMAL, SendMessageW, SetCursor, SetForegroundWindow, SetPropW,
-    SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WM_SETFONT,
-    WM_SETICON, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT,
-    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    FindWindowW, GWLP_USERDATA, GetClientRect, GetCursorPos, GetMessageW, GetPropW,
+    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, HICON, HMENU, HWND_BROADCAST,
+    ICON_BIG, ICON_SMALL, ICONINFO, IDC_ARROW, IDC_HAND, IDYES, LoadCursorW, MB_ICONERROR,
+    MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_YESNO, MSG, MessageBoxW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, RemovePropW, SW_SHOW, SW_SHOWNORMAL,
+    SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow, SetPropW,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR,
+    WM_SETFONT, WM_SETICON, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
+    WS_EX_CONTROLPARENT, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::{BOOL, Interface, PCWSTR, w};
 
@@ -231,11 +236,25 @@ fn message_box(
 }
 
 fn kill_running_app() {
+    // Request graceful shutdown first so Wandlet removes its tray icon cleanly.
+    let quit_msg = unsafe { RegisterWindowMessageW(w!("Wandlet_Quit")) };
+    if quit_msg != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND_BROADCAST), quit_msg, WPARAM(0), LPARAM(0));
+        }
+        for _ in 0..12 {
+            let still_alive = unsafe { FindWindowW(w!("Wandlet_ControllerWindow"), None) }.is_ok();
+            if !still_alive {
+                return;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
     let _ = Command::new("taskkill")
         .args(["/F", "/IM", APP_EXE])
         .creation_flags(CREATE_NO_WINDOW)
         .status();
-    thread::sleep(Duration::from_millis(500));
+    thread::sleep(Duration::from_millis(400));
 }
 
 fn reg_set_sz(subkey: &str, name: &str, value: &str) {
@@ -490,93 +509,18 @@ fn existing_install_dir() -> Option<PathBuf> {
     default.join(APP_EXE).exists().then_some(default)
 }
 
-// ───────────────────── Procedural Wandlet Brand Icon ──────────────────────
-
-fn sd_round_box(px: f32, py: f32, bx: f32, by: f32, radius: f32) -> f32 {
-    let qx = px.abs() - bx + radius;
-    let qy = py.abs() - by + radius;
-    (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - radius
-}
-
-fn sd_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
-    let (pax, pay, bax, bay) = (px - ax, py - ay, bx - ax, by - ay);
-    let h = ((pax * bax + pay * bay) / (bax * bax + bay * bay).max(1e-6)).clamp(0.0, 1.0);
-    let (dx, dy) = (pax - bax * h, pay - bay * h);
-    (dx * dx + dy * dy).sqrt()
-}
-
-fn sd_sparkle(px: f32, py: f32, radius: f32) -> f32 {
-    let (ax, ay) = (px.abs(), py.abs());
-    let h_arm = (ax / radius) + (ay / (radius * 0.24)) - 1.0;
-    let v_arm = (ay / radius) + (ax / (radius * 0.24)) - 1.0;
-    h_arm.min(v_arm) * (radius * 0.22)
-}
-
-fn sample_wand_pixel(x: f32, y: f32) -> (f32, f32, f32, f32) {
-    let shadow_d = sd_round_box(x, y - 0.05, 0.72, 0.72, 0.34);
-    let shadow_a = ((0.16 - shadow_d) / 0.24).clamp(0.0, 1.0) * 0.30;
-    let badge_d = sd_round_box(x, y, 0.72, 0.72, 0.34);
-    if badge_d > 0.02 {
-        return (0.04, 0.04, 0.10, shadow_a);
-    }
-    let badge_a = ((0.02 - badge_d) / 0.04).clamp(0.0, 1.0);
-    let t = ((x + y) * 0.38 + 0.5).clamp(0.0, 1.0);
-    let (mut r, mut g, mut b) = (0.37 + 0.20 * t, 0.39 - 0.05 * t, 0.95 + 0.02 * t);
-    if badge_d > -0.055 {
-        let rim = ((badge_d + 0.055) / 0.055).clamp(0.0, 1.0) * 0.26;
-        r += (1.0 - r) * rim;
-        g += (1.0 - g) * rim;
-        b += (1.0 - b) * rim;
-    }
-    let wand_d = sd_segment(x, y, -0.34, 0.34, 0.14, -0.14) - 0.068;
-    let tip_d = sd_segment(x, y, 0.04, -0.04, 0.16, -0.16) - 0.072;
-    let star_main = sd_sparkle(x - 0.28, y + 0.28, 0.21);
-    let star_small = sd_sparkle(x + 0.28, y + 0.24, 0.11);
-    let dot_d = ((x - 0.28).powi(2) + (y - 0.22).powi(2)).sqrt() - 0.055;
-    let icon_d = wand_d.min(star_main).min(star_small).min(dot_d);
-    if icon_d < 0.025 {
-        let ia = ((0.025 - icon_d) / 0.045).clamp(0.0, 1.0);
-        let gold = star_main < 0.02 || tip_d < 0.015;
-        let (ir, ig, ib) = if gold { (1.0, 0.94, 0.62) } else { (1.0, 1.0, 1.0) };
-        r = r * (1.0 - ia) + ir * ia;
-        g = g * (1.0 - ia) + ig * ia;
-        b = b * (1.0 - ia) + ib * ia;
-    }
-    (r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0), badge_a.max(shadow_a))
-}
+// ───────────────────── Shared Wandlet Brand Icon ─────────────────────────
 
 fn create_wand_hicon(size: u32) -> HICON {
     let s = size.max(16) as usize;
-    let mut bgra = vec![0u8; s * s * 4];
-    let inv_s = 1.0 / (s as f32);
-    for py in 0..s {
-        for px in 0..s {
-            let (mut ar, mut ag, mut ab, mut aa) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-            for sy in 0..4 {
-                for sx in 0..4 {
-                    let u = ((px as f32 + (sx as f32 + 0.5) * 0.25) * inv_s) * 2.0 - 1.0;
-                    let v = ((py as f32 + (sy as f32 + 0.5) * 0.25) * inv_s) * 2.0 - 1.0;
-                    let (r, g, b, a) = sample_wand_pixel(u, v);
-                    ar += r * a;
-                    ag += g * a;
-                    ab += b * a;
-                    aa += a;
-                }
-            }
-            let norm = 1.0 / 16.0;
-            let a_u8 = (aa * norm * 255.0).clamp(0.0, 255.0) as u8;
-            let idx = (py * s + px) * 4;
-            if a_u8 > 0 && a_u8 < 255 {
-                let af = f32::from(a_u8) / 255.0;
-                bgra[idx] = ((ab * norm * 255.0) / af).clamp(0.0, 255.0) as u8;
-                bgra[idx + 1] = ((ag * norm * 255.0) / af).clamp(0.0, 255.0) as u8;
-                bgra[idx + 2] = ((ar * norm * 255.0) / af).clamp(0.0, 255.0) as u8;
-            } else {
-                bgra[idx] = (ab * norm * 255.0).clamp(0.0, 255.0) as u8;
-                bgra[idx + 1] = (ag * norm * 255.0).clamp(0.0, 255.0) as u8;
-                bgra[idx + 2] = (ar * norm * 255.0).clamp(0.0, 255.0) as u8;
-            }
-            bgra[idx + 3] = a_u8;
+    let mut bgra = wand_icon_sdf::render_wand_bitmap_bgra_with_scale_boost(size, 1.0, 1.0);
+    for px in bgra.chunks_exact_mut(4) {
+        let a = px[3];
+        if a > 0 && a < 255 {
+            let af = f32::from(a) / 255.0;
+            px[0] = (f32::from(px[0]) / af).min(255.0) as u8;
+            px[1] = (f32::from(px[1]) / af).min(255.0) as u8;
+            px[2] = (f32::from(px[2]) / af).min(255.0) as u8;
         }
     }
     let bmi = BITMAPINFO {
@@ -1071,28 +1015,81 @@ fn get_text(h: HWND) -> String {
 
 fn browse_folder(owner: HWND, title: &str) -> Option<PathBuf> {
     let t = wide(title);
-    let mut name = [0u16; 260];
-    let bi = BROWSEINFOW {
-        hwndOwner: owner,
-        pszDisplayName: windows::core::PWSTR(name.as_mut_ptr()),
-        lpszTitle: PCWSTR(t.as_ptr()),
-        ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
+    // SAFETY: Standard STA COM `IFileOpenDialog` folder picker (no 260-char MAX_PATH limit).
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let opts = dialog.GetOptions().ok()?;
+        let _ = dialog.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+        let _ = dialog.SetTitle(PCWSTR(t.as_ptr()));
+        if dialog.Show(Some(owner)).is_err() {
+            return None;
+        }
+        let item = dialog.GetResult().ok()?;
+        let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        if pwstr.is_null() {
+            return None;
+        }
+        let s = pwstr.to_string().ok();
+        CoTaskMemFree(Some(pwstr.0 as *const c_void));
+        s.filter(|p| !p.is_empty()).map(PathBuf::from)
+    }
+}
+
+fn monitor_work_area_and_dpi_at_cursor() -> (RECT, u32) {
+    let mut pt = POINT::default();
+    let hmon = unsafe {
+        if GetCursorPos(&mut pt).is_ok() {
+            MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)
+        } else {
+            MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTONEAREST)
+        }
+    };
+    let mut mi = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
-    // SAFETY: Buffers outlive call; returned PIDL is freed.
+    let wa = if unsafe { GetMonitorInfoW(hmon, &mut mi).as_bool() } {
+        mi.rcWork
+    } else {
+        RECT { left: 0, top: 0, right: 1920, bottom: 1040 }
+    };
+    let mut dx = 96u32;
+    let mut dy = 96u32;
+    let dpi = if unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).is_ok() } {
+        dx.max(96)
+    } else {
+        unsafe { GetDpiForSystem().max(96) }
+    };
+    (wa, dpi)
+}
+
+fn relayout_controls(ui: &mut SetupUi) {
+    let sc = |v: i32| sc_px(v, ui.dpi);
+    let w = sc(572);
+    let h = sc(390);
+    let pad = sc(24);
+    let card_w = w - pad * 2;
+    ui.input_card = RECT { left: pad, top: sc(76), right: pad + card_w, bottom: sc(154) };
+    ui.options_card = RECT { left: pad, top: sc(168), right: pad + card_w, bottom: sc(318) };
+    let browse_w = sc(84);
+    let ed_x = ui.input_card.left + sc(16);
+    let ed_y = ui.input_card.top + sc(41);
+    let ed_w = card_w - sc(32) - browse_w - sc(10);
+    let sw_x = ui.options_card.left + sc(10);
+    let sw_w = card_w - sc(20);
+    let sw_h = sc(34);
+    let foot_y = h - sc(44);
     unsafe {
-        let pidl = SHBrowseForFolderW(&bi);
-        if pidl.is_null() {
-            return None;
-        }
-        let mut path = [0u16; 260];
-        let ok = SHGetPathFromIDListW(pidl, &mut path).as_bool();
-        CoTaskMemFree(Some(pidl as *const c_void));
-        if !ok {
-            return None;
-        }
-        let end = path.iter().position(|&c| c == 0).unwrap_or(path.len());
-        Some(PathBuf::from(String::from_utf16_lossy(&path[..end])))
+        let _ = SetWindowPos(ui.btn_lang, None, w - pad - sc(78), sc(24), sc(78), sc(28), SWP_NOZORDER);
+        let _ = SetWindowPos(ui.edit_dir, None, ed_x, ed_y, ed_w, sc(22), SWP_NOZORDER);
+        let _ = SetWindowPos(ui.btn_browse, None, ed_x + ed_w + sc(10), ui.input_card.top + sc(36), browse_w, sc(30), SWP_NOZORDER);
+        let _ = SetWindowPos(ui.sw_desktop, None, sw_x, ui.options_card.top + sc(34), sw_w, sw_h, SWP_NOZORDER);
+        let _ = SetWindowPos(ui.sw_autostart, None, sw_x, ui.options_card.top + sc(70), sw_w, sw_h, SWP_NOZORDER);
+        let _ = SetWindowPos(ui.sw_launch, None, sw_x, ui.options_card.top + sc(106), sw_w, sw_h, SWP_NOZORDER);
+        let _ = SetWindowPos(ui.btn_install, None, w - pad - sc(108), foot_y, sc(108), sc(32), SWP_NOZORDER);
+        let _ = SetWindowPos(ui.btn_cancel, None, w - pad - sc(108) - sc(10) - sc(82), foot_y, sc(82), sc(32), SWP_NOZORDER);
+        let _ = SendMessageW(ui.edit_dir, WM_SETFONT, Some(WPARAM(ui.font_body.0 as usize)), Some(LPARAM(1)));
     }
 }
 
@@ -1132,6 +1129,38 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
 
     match msg {
         WM_ERASEBKGND => LRESULT(1),
+        WM_DPICHANGED => {
+            let new_dpi = (wparam.0 & 0xFFFF) as u32;
+            let suggested = unsafe { &*(lparam.0 as *const RECT) };
+            ui.dpi = new_dpi.max(96);
+            unsafe {
+                for f in [ui.font_title, ui.font_bold, ui.font_body, ui.font_small] {
+                    if !f.is_invalid() {
+                        let _ = DeleteObject(f.into());
+                    }
+                }
+            }
+            ui.font_title = make_font(ui.dpi, 18, true);
+            ui.font_bold = make_font(ui.dpi, 13, true);
+            ui.font_body = make_font(ui.dpi, 13, false);
+            ui.font_small = make_font(ui.dpi, 11, false);
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    suggested.left,
+                    suggested.top,
+                    suggested.right - suggested.left,
+                    suggested.bottom - suggested.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            relayout_controls(ui);
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
         WM_CTLCOLOREDIT => {
             let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut _);
             unsafe {
@@ -1290,7 +1319,7 @@ fn run_gui(lang: Lang, initial: Options) {
         };
         RegisterClassExW(&wc);
 
-        let dpi = GetDpiForSystem().max(96);
+        let (wa, dpi) = monitor_work_area_and_dpi_at_cursor();
         let sc = |v: i32| sc_px(v, dpi);
         let pal = Palette::system();
         let icon = create_wand_hicon(48);
@@ -1301,8 +1330,8 @@ fn run_gui(lang: Lang, initial: Options) {
         let mut wr = RECT { left: 0, top: 0, right: w, bottom: h };
         let _ = AdjustWindowRectEx(&mut wr, style, false, WS_EX_CONTROLPARENT);
         let (ww, wh) = (wr.right - wr.left, wr.bottom - wr.top);
-        let sx = GetSystemMetrics(SM_CXSCREEN);
-        let sy = GetSystemMetrics(SM_CYSCREEN);
+        let pos_x = wa.left + ((wa.right - wa.left - ww) / 2).max(0);
+        let pos_y = wa.top + ((wa.bottom - wa.top - wh) / 2).max(0);
 
         let pad = sc(24);
         let card_w = w - pad * 2;
@@ -1341,8 +1370,8 @@ fn run_gui(lang: Lang, initial: Options) {
             class,
             PCWSTR(title.as_ptr()),
             style,
-            ((sx - ww) / 2).max(0),
-            ((sy - wh) / 2).max(0),
+            pos_x,
+            pos_y,
             ww,
             wh,
             None,

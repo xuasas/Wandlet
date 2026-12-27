@@ -1,13 +1,16 @@
 /target/
 /installer/target/
+/installer/Wandlet-Setup.exe
 /dist/
 code_artifact.md
 *.pdb
 *.log
+*.log.*
 *.bak
 *.tmp
 config.toml
 usage_stats.json
+history.json
 .env
 .env.*
 *.key

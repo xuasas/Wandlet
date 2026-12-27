@@ -26,8 +26,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BSTR, Interface};
 
+use crate::apps;
 use crate::clipboard;
 use crate::config::FilterConfig;
+use crate::i18n::{self, Lang};
 use crate::state::{PixelRect, is_likely_short_or_search_box, scale_px, to_logical_px};
 use crate::win_util;
 
@@ -35,6 +37,13 @@ use crate::win_util;
 pub enum TextChannel {
     Uia,
     Clipboard,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReadScope {
+    #[default]
+    FullInput,
+    Selection,
 }
 
 #[derive(Debug, Clone)]
@@ -61,6 +70,7 @@ pub enum BridgeReply {
     FocusInspected(FocusInspectionResult),
     TextRead {
         target: TargetInfo,
+        scope: ReadScope,
         result: std::result::Result<(String, TextChannel), String>,
     },
     TextWritten {
@@ -79,10 +89,14 @@ enum BridgeCommand {
     ReadFromFocused {
         preferred_target: Option<TargetInfo>,
         filter: FilterConfig,
+        selection_first: bool,
+        lang: Lang,
     },
     WriteToTarget {
         target: TargetInfo,
         text: String,
+        scope: ReadScope,
+        lang: Lang,
     },
 }
 
@@ -127,17 +141,28 @@ impl TextBridge {
         });
     }
 
-    pub fn read_text(&self, preferred_target: Option<TargetInfo>, filter: FilterConfig) {
+    pub fn read_text(
+        &self,
+        preferred_target: Option<TargetInfo>,
+        filter: FilterConfig,
+        selection_first: bool,
+        lang: Lang,
+    ) {
         let _ = self.cmd_tx.try_send(BridgeCommand::ReadFromFocused {
             preferred_target,
             filter,
+            selection_first,
+            lang,
         });
     }
 
-    pub fn write_text(&self, target: TargetInfo, text: String) {
-        let _ = self
-            .cmd_tx
-            .try_send(BridgeCommand::WriteToTarget { target, text });
+    pub fn write_text(&self, target: TargetInfo, text: String, scope: ReadScope, lang: Lang) {
+        let _ = self.cmd_tx.try_send(BridgeCommand::WriteToTarget {
+            target,
+            text,
+            scope,
+            lang,
+        });
     }
 
     pub fn drain_replies(&self) -> Vec<BridgeReply> {
@@ -148,22 +173,17 @@ impl TextBridge {
     }
 }
 
-/// Initializes `IUIAutomation2` on the current COM thread with 50ms timeouts.
-/// Used both by the worker thread and by `--diagnose`.
+/// Initializes `IUIAutomation2` on the current COM thread with timeout guards.
 pub fn init_uia2_with_timeouts() -> std::result::Result<(IUIAutomation, IUIAutomation2), String> {
-    // SAFETY: Standard COM initialization on caller's thread.
     let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     if hr.is_err() {
         return Err(format!("CoInitializeEx failed: {hr:?}"));
     }
 
-    // SAFETY: Creating standard Windows UIAutomation8 COM object.
-    let uia2: IUIAutomation2 = unsafe { CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER) }
-        .map_err(|e| format!("CoCreateInstance(CUIAutomation8) failed: {e}"))?;
+    let uia2: IUIAutomation2 =
+        unsafe { CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER) }
+            .map_err(|e| format!("CoCreateInstance(CUIAutomation8) failed: {e}"))?;
 
-    // Apply 200ms/250ms timeout guards so Chromium/Electron cross-process AX trees
-    // have enough time while frozen apps still cannot stall the worker thread.
-    // SAFETY: `uia2` is a valid `IUIAutomation2` interface pointer.
     unsafe {
         let _ = uia2.SetConnectionTimeout(200);
         let _ = uia2.SetTransactionTimeout(250);
@@ -175,12 +195,16 @@ pub fn init_uia2_with_timeouts() -> std::result::Result<(IUIAutomation, IUIAutom
     Ok((uia, uia2))
 }
 
-fn push_reply(queue: &Mutex<VecDeque<BridgeReply>>, notify_raw: isize, notify_msg: u32, reply: BridgeReply) {
+fn push_reply(
+    queue: &Mutex<VecDeque<BridgeReply>>,
+    notify_raw: isize,
+    notify_msg: u32,
+    reply: BridgeReply,
+) {
     if let Ok(mut guard) = queue.lock() {
         guard.push_back(reply);
     }
     let hwnd = HWND(notify_raw as *mut _);
-    // SAFETY: `PostMessageW` is thread-safe and non-blocking.
     unsafe {
         let _ = PostMessageW(Some(hwnd), notify_msg, WPARAM(0), LPARAM(0));
     }
@@ -247,22 +271,27 @@ fn run_bridge_worker(
             BridgeCommand::ReadFromFocused {
                 preferred_target,
                 filter,
+                selection_first,
+                lang,
             } => {
                 let outcome = read_from_target_or_focused(
                     uia_opt.as_ref(),
                     preferred_target,
                     &filter,
+                    selection_first,
+                    lang,
                     &mut next_target_id,
                     &mut cached,
                 );
                 match outcome {
-                    Ok((target, text, channel)) => {
+                    Ok((target, text, channel, scope)) => {
                         push_reply(
                             &reply_queue,
                             notify_raw,
                             notify_msg,
                             BridgeReply::TextRead {
                                 target,
+                                scope,
                                 result: Ok((text, channel)),
                             },
                         );
@@ -275,14 +304,20 @@ fn run_bridge_worker(
                             notify_msg,
                             BridgeReply::TextRead {
                                 target: fallback_target,
+                                scope: ReadScope::FullInput,
                                 result: Err(err),
                             },
                         );
                     }
                 }
             }
-            BridgeCommand::WriteToTarget { target, text } => {
-                let res = write_back_to_target(&target, &text, cached.as_ref());
+            BridgeCommand::WriteToTarget {
+                target,
+                text,
+                scope,
+                lang,
+            } => {
+                let res = write_back_to_target(&target, &text, scope, lang, cached.as_ref());
                 push_reply(
                     &reply_queue,
                     notify_raw,
@@ -295,7 +330,6 @@ fn run_bridge_worker(
 
     drop(cached);
     drop(uia_opt);
-    // SAFETY: Balancing `CoInitializeEx` in `init_uia2_with_timeouts`.
     unsafe {
         CoUninitialize();
     }
@@ -309,7 +343,6 @@ fn inspect_focused_element(
     next_target_id: &mut u64,
     cached: &mut Option<CachedTarget>,
 ) -> Option<TargetInfo> {
-    // SAFETY: Pure Win32 foreground window query.
     let fg = unsafe { GetForegroundWindow() };
     if fg.is_invalid() || (expected_hwnd != 0 && fg.0 as isize != expected_hwnd) {
         return None;
@@ -320,20 +353,21 @@ fn inspect_focused_element(
         debug!("Inspect rejected by filter: proc={proc_name}");
         return None;
     }
+    // Never auto-show the floating wand in raw terminal windows where Ctrl+A/C could send SIGINT.
+    if apps::is_terminal_app(&proc_name) {
+        return None;
+    }
 
-    let is_chromium_proc = is_chromium_family(&proc_name, "");
+    let is_chromium_proc = apps::is_chromium_family(&proc_name, "");
     let window_title = win_util::window_title_from_hwnd(fg);
 
     if let Some(uia) = uia_opt
         && let Ok(elem) = unsafe { uia.GetFocusedElement() }
     {
-        // Verify PID belongs to a non-self process.
         let elem_pid = unsafe { elem.CurrentProcessId().unwrap_or(0) } as u32;
         if elem_pid == std::process::id() {
             return None;
         }
-
-        // Filter password fields immediately.
         if unsafe { elem.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false) } {
             debug!("Inspect rejected password field: proc={proc_name}");
             return None;
@@ -359,7 +393,7 @@ fn inspect_focused_element(
                 .map(|b| String::try_from(&b).unwrap_or_default())
                 .unwrap_or_default()
         };
-        let is_chromium_or_electron = is_chromium_family(&proc_name, &cls_name);
+        let is_chromium_or_electron = apps::is_chromium_family(&proc_name, &cls_name);
 
         let is_editable_type = ctrl_type == UIA_EditControlTypeId
             || ctrl_type == UIA_DocumentControlTypeId
@@ -380,7 +414,8 @@ fn inspect_focused_element(
         }
 
         let raw_rect = unsafe { elem.CurrentBoundingRectangle().ok()? };
-        let mut input_rect = PixelRect::new(raw_rect.left, raw_rect.top, raw_rect.right, raw_rect.bottom);
+        let mut input_rect =
+            PixelRect::new(raw_rect.left, raw_rect.top, raw_rect.right, raw_rect.bottom);
         if !input_rect.is_valid() {
             if is_chromium_or_electron {
                 input_rect = refine_electron_anchor(fg);
@@ -390,7 +425,11 @@ fn inspect_focused_element(
         }
 
         let (work_area, dpi) = win_util::monitor_work_area_and_dpi(input_rect);
-        let name = unsafe { elem.CurrentName().map(|b| String::try_from(&b).unwrap_or_default()).unwrap_or_default() };
+        let name = unsafe {
+            elem.CurrentName()
+                .map(|b| String::try_from(&b).unwrap_or_default())
+                .unwrap_or_default()
+        };
         let auto_id = unsafe {
             elem.CurrentAutomationId()
                 .map(|b| String::try_from(&b).unwrap_or_default())
@@ -402,7 +441,6 @@ fn inspect_focused_element(
             return None;
         }
 
-        // Cheap length verification when UIA exposes text directly.
         if let Some(text) = try_read_uia_element(&elem) {
             let trimmed = text.trim();
             let char_count = trimmed.chars().count();
@@ -412,7 +450,6 @@ fn inspect_focused_element(
             }
         }
 
-        // If Electron/Chromium returned the entire window Document/Pane, refine anchor to caret or chat-box bottom-right.
         if is_chromium_or_electron && to_logical_px(input_rect.height(), dpi) > 420 {
             input_rect = refine_electron_anchor(fg);
         }
@@ -441,7 +478,6 @@ fn inspect_focused_element(
         });
     }
 
-    // Fallback for Chromium/Electron apps when UIA GetFocusedElement fails or times out.
     if is_chromium_proc {
         let input_rect = refine_electron_anchor(fg);
         if input_rect.is_valid() {
@@ -526,35 +562,38 @@ fn refine_electron_anchor(fg: HWND) -> PixelRect {
     PixelRect::new(400, 300, 900, 380)
 }
 
+type ReadOutcome = std::result::Result<(TargetInfo, String, TextChannel, ReadScope), Box<(TargetInfo, String)>>;
+
 fn read_from_target_or_focused(
     uia_opt: Option<&IUIAutomation>,
     preferred_target: Option<TargetInfo>,
     _filter: &FilterConfig,
+    selection_first: bool,
+    lang: Lang,
     next_target_id: &mut u64,
     cached: &mut Option<CachedTarget>,
-) -> std::result::Result<(TargetInfo, String, TextChannel), Box<(TargetInfo, String)>> {
-    // 1. If launched from the wand click, prefer the cached UIA element first.
+) -> ReadOutcome {
+    // 1. Wand click: always read the full input box of the cached target.
     if let Some(target) = preferred_target {
         if let Some(c) = cached.as_ref()
             && c.target_id == target.target_id
             && let Some(text) = try_read_uia_element(&c.element)
             && !text.trim().is_empty()
         {
-            return Ok((target, text, TextChannel::Uia));
+            return Ok((target, text, TextChannel::Uia, ReadScope::FullInput));
         }
-        // Fallback to Channel B (clipboard) on the target window.
-        return match read_via_clipboard(target.hwnd) {
-            Ok(text) => Ok((target, text, TextChannel::Clipboard)),
+        return match read_via_clipboard(target.hwnd, false, lang) {
+            Ok(text) => Ok((target, text, TextChannel::Clipboard, ReadScope::FullInput)),
             Err(e) => Err(Box::new((target, e))),
         };
     }
 
-    // 2. Launched via global hotkey (Alt+E): inspect current foreground window directly.
-    // SAFETY: Foreground query on worker thread.
+    // 2. Global hotkey (Alt+E): inspect current foreground window directly.
     let fg = unsafe { GetForegroundWindow() };
     let fg_raw = fg.0 as isize;
     let proc_name = win_util::process_name_from_hwnd(fg).unwrap_or_else(|| "unknown.exe".to_owned());
     let window_title = win_util::window_title_from_hwnd(fg);
+    let is_term = apps::is_terminal_app(&proc_name);
 
     let mut target = TargetInfo {
         target_id: {
@@ -568,17 +607,26 @@ fn read_from_target_or_focused(
         input_rect: fallback_window_anchor(fg),
         work_area: PixelRect::new(0, 0, 1920, 1040),
         dpi: 96,
-        is_chromium_or_electron: is_chromium_family(&proc_name, ""),
+        is_chromium_or_electron: apps::is_chromium_family(&proc_name, ""),
     };
     let (wa, dpi) = win_util::monitor_work_area_and_dpi(target.input_rect);
     target.work_area = wa;
     target.dpi = dpi;
 
+    let mut uia_full_text: Option<String> = None;
     if let Some(uia) = uia_opt
         && let Ok(elem) = unsafe { uia.GetFocusedElement() }
     {
         if unsafe { elem.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false) } {
-            return Err(Box::new((target, "出于安全保护，密码输入框不支持读取优化。".to_owned())));
+            return Err(Box::new((
+                target,
+                i18n::tr(
+                    lang,
+                    "出于安全保护，密码输入框不支持读取优化。",
+                    "Password fields are blocked for security.",
+                )
+                .to_owned(),
+            )));
         }
         if let Ok(r) = unsafe { elem.CurrentBoundingRectangle() } {
             let pr = PixelRect::new(r.left, r.top, r.right, r.bottom);
@@ -594,31 +642,64 @@ fn read_from_target_or_focused(
                 .map(|b| String::try_from(&b).unwrap_or_default())
                 .unwrap_or_default()
         };
-        target.is_chromium_or_electron = is_chromium_family(&proc_name, &cls_name);
+        target.is_chromium_or_electron = apps::is_chromium_family(&proc_name, &cls_name);
 
+        if selection_first
+            && let Some(sel_text) = try_read_uia_selection(&elem)
+            && !sel_text.trim().is_empty()
+        {
+            let tid = target.target_id;
+            *cached = Some(CachedTarget {
+                target_id: tid,
+                element: elem,
+            });
+            return Ok((target, sel_text, TextChannel::Uia, ReadScope::Selection));
+        }
+
+        uia_full_text = try_read_uia_element(&elem);
         let tid = target.target_id;
-        let uia_text = try_read_uia_element(&elem);
         *cached = Some(CachedTarget {
             target_id: tid,
             element: elem,
         });
-
-        if let Some(text) = uia_text
-            && !text.trim().is_empty()
-        {
-            return Ok((target, text, TextChannel::Uia));
-        }
     }
 
-    match read_via_clipboard(target.hwnd) {
-        Ok(text) => Ok((target, text, TextChannel::Clipboard)),
+    // Selection-first clipboard probe before selecting the whole box.
+    if selection_first
+        && let Ok(sel_text) = try_read_selection_via_clipboard(target.hwnd, is_term)
+        && !sel_text.trim().is_empty()
+    {
+        return Ok((target, sel_text, TextChannel::Clipboard, ReadScope::Selection));
+    }
+
+    if let Some(text) = uia_full_text
+        && !text.trim().is_empty()
+    {
+        return Ok((target, text, TextChannel::Uia, ReadScope::FullInput));
+    }
+
+    // Never send raw Ctrl+A / Ctrl+C to terminal windows (prevents SIGINT / line jumps).
+    if is_term {
+        return Err(Box::new((
+            target,
+            i18n::tr(
+                lang,
+                "终端窗口为避免中断进程，请先选中文本后再按快捷键。",
+                "In terminals, select text first before pressing the hotkey (avoids SIGINT).",
+            )
+            .to_owned(),
+        )));
+    }
+
+    match read_via_clipboard(target.hwnd, false, lang) {
+        Ok(text) => Ok((target, text, TextChannel::Clipboard, ReadScope::FullInput)),
         Err(e) => Err(Box::new((target, e))),
     }
 }
 
 fn fallback_window_anchor(hwnd: HWND) -> PixelRect {
     let mut r = RECT::default();
-    if unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut r).is_ok() } {
+    if unsafe { GetWindowRect(hwnd, &mut r).is_ok() } {
         let w = r.right - r.left;
         let h = r.bottom - r.top;
         if w > 200 && h > 160 {
@@ -628,21 +709,56 @@ fn fallback_window_anchor(hwnd: HWND) -> PixelRect {
     PixelRect::new(400, 300, 900, 360)
 }
 
+fn try_read_uia_selection(elem: &IUIAutomationElement) -> Option<String> {
+    let tp =
+        unsafe { elem.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).ok()? };
+    let ranges = unsafe { tp.GetSelection().ok()? };
+    let len = unsafe { ranges.Length().ok()? };
+    if len <= 0 {
+        return None;
+    }
+    let mut combined = String::new();
+    for i in 0..len {
+        if let Ok(range) = unsafe { ranges.GetElement(i) }
+            && let Ok(val) = unsafe { range.GetText(-1) }
+        {
+            let s = String::try_from(&val)
+                .unwrap_or_default()
+                .replace("\r\n", "\n")
+                .replace('\r', "\n");
+            combined.push_str(&s);
+        }
+    }
+    if combined.trim().is_empty() {
+        None
+    } else {
+        Some(combined)
+    }
+}
+
 fn try_read_uia_element(elem: &IUIAutomationElement) -> Option<String> {
-    if let Ok(vp) = unsafe { elem.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
+    if let Ok(vp) =
+        unsafe { elem.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
         && let Ok(val) = unsafe { vp.CurrentValue() }
     {
-        let s = String::try_from(&val).unwrap_or_default().replace("\r\n", "\n").replace('\r', "\n");
+        let s = String::try_from(&val)
+            .unwrap_or_default()
+            .replace("\r\n", "\n")
+            .replace('\r', "\n");
         if !s.is_empty() {
             return Some(s);
         }
     }
 
-    if let Ok(tp) = unsafe { elem.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }
+    if let Ok(tp) =
+        unsafe { elem.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }
         && let Ok(range) = unsafe { tp.DocumentRange() }
         && let Ok(val) = unsafe { range.GetText(-1) }
     {
-        let s = String::try_from(&val).unwrap_or_default().replace("\r\n", "\n").replace('\r', "\n");
+        let s = String::try_from(&val)
+            .unwrap_or_default()
+            .replace("\r\n", "\n")
+            .replace('\r', "\n");
         if !s.is_empty() {
             return Some(s);
         }
@@ -651,9 +767,12 @@ fn try_read_uia_element(elem: &IUIAutomationElement) -> Option<String> {
     None
 }
 
-fn read_via_clipboard(target_hwnd: isize) -> std::result::Result<String, String> {
+fn try_read_selection_via_clipboard(
+    target_hwnd: isize,
+    is_terminal: bool,
+) -> std::result::Result<String, String> {
     if target_hwnd == 0 {
-        return Err("未找到目标窗口".to_owned());
+        return Ok(String::new());
     }
     ensure_foreground(HWND(target_hwnd as *mut _));
     wait_for_modifiers_released();
@@ -661,9 +780,58 @@ fn read_via_clipboard(target_hwnd: isize) -> std::result::Result<String, String>
     let snapshot = clipboard::capture_snapshot().map_err(|e| e.to_string())?;
     let cleared_seq = clipboard::clear_clipboard().map_err(|e| e.to_string())?;
 
-    // Send Ctrl+A then Ctrl+C
-    send_ctrl_combo(b'A');
-    thread::sleep(Duration::from_millis(45));
+    if is_terminal {
+        send_ctrl_shift_combo(b'C');
+    } else {
+        send_ctrl_combo(b'C');
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(180);
+    let mut copied_seq = cleared_seq;
+    while Instant::now() < deadline {
+        let now_seq = clipboard::sequence_number();
+        if now_seq != cleared_seq {
+            copied_seq = now_seq;
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+
+    let text = if copied_seq != cleared_seq {
+        clipboard::read_unicode_text()
+            .map_err(|e| e.to_string())?
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    let seq_to_check = clipboard::sequence_number();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(60));
+        let _ = clipboard::restore_snapshot_if_unchanged(&snapshot, seq_to_check);
+    });
+
+    Ok(text)
+}
+
+fn read_via_clipboard(
+    target_hwnd: isize,
+    selection_only: bool,
+    lang: Lang,
+) -> std::result::Result<String, String> {
+    if target_hwnd == 0 {
+        return Err(i18n::tr(lang, "未找到目标窗口", "Target window not found").to_owned());
+    }
+    ensure_foreground(HWND(target_hwnd as *mut _));
+    wait_for_modifiers_released();
+
+    let snapshot = clipboard::capture_snapshot().map_err(|e| e.to_string())?;
+    let cleared_seq = clipboard::clear_clipboard().map_err(|e| e.to_string())?;
+
+    if !selection_only {
+        send_ctrl_combo(b'A');
+        thread::sleep(Duration::from_millis(45));
+    }
     send_ctrl_combo(b'C');
 
     let deadline = Instant::now() + Duration::from_millis(360);
@@ -685,7 +853,6 @@ fn read_via_clipboard(target_hwnd: isize) -> std::result::Result<String, String>
         String::new()
     };
 
-    // Schedule silent clipboard restoration after a short delay.
     let seq_to_check = clipboard::sequence_number();
     thread::spawn(move || {
         thread::sleep(Duration::from_millis(60));
@@ -695,7 +862,14 @@ fn read_via_clipboard(target_hwnd: isize) -> std::result::Result<String, String>
     });
 
     if text.trim().is_empty() {
-        return Err("未能从当前输入框读取到文本（请确认光标位于可编辑区域且内容不为空）".to_owned());
+        return Err(
+            i18n::tr(
+                lang,
+                "未能从当前输入框读取到文本（请确认光标位于可编辑区域且内容不为空）",
+                "Could not read text from the active input box (ensure cursor is in a non-empty editable field).",
+            )
+            .to_owned(),
+        );
     }
 
     Ok(text)
@@ -704,44 +878,60 @@ fn read_via_clipboard(target_hwnd: isize) -> std::result::Result<String, String>
 fn write_back_to_target(
     target: &TargetInfo,
     text: &str,
+    scope: ReadScope,
+    _lang: Lang,
     cached: Option<&CachedTarget>,
 ) -> std::result::Result<TextChannel, String> {
     let hwnd = HWND(target.hwnd as *mut _);
     ensure_foreground(hwnd);
     wait_for_modifiers_released();
 
-    // Channel A: Direct UIA ValuePattern for native non-Chromium controls.
-    if !target.is_chromium_or_electron
+    let is_term = apps::is_terminal_app(&target.process_name);
+
+    // Full-input Channel A: Direct UIA ValuePattern for native non-Chromium controls.
+    if scope == ReadScope::FullInput
+        && !target.is_chromium_or_electron
+        && !is_term
         && let Some(c) = cached
         && c.target_id == target.target_id
-        && let Ok(vp) =
-            unsafe { c.element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
+        && let Ok(vp) = unsafe {
+            c.element
+                .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+        }
         && !unsafe { vp.CurrentIsReadOnly().map(|b| b.as_bool()).unwrap_or(true) }
     {
         let bstr = BSTR::from(text);
-        if unsafe { vp.SetValue(&bstr).is_ok() } {
-            // Verify value actually applied; some controls return S_OK but ignore SetValue.
-            if let Ok(actual) = unsafe { vp.CurrentValue() } {
-                let norm_actual = String::try_from(&actual).unwrap_or_default().replace("\r\n", "\n");
-                let norm_expected = text.replace("\r\n", "\n");
-                if norm_actual == norm_expected {
-                    return Ok(TextChannel::Uia);
-                }
+        if unsafe { vp.SetValue(&bstr).is_ok() }
+            && let Ok(actual) = unsafe { vp.CurrentValue() }
+        {
+            let norm_actual = String::try_from(&actual)
+                .unwrap_or_default()
+                .replace("\r\n", "\n");
+            let norm_expected = text.replace("\r\n", "\n");
+            if norm_actual == norm_expected {
+                return Ok(TextChannel::Uia);
             }
         }
     }
 
-    // Channel B: Clipboard snapshot + Ctrl+A + Ctrl+V + delayed non-destructive restore.
+    // Channel B: Clipboard snapshot + (optional Ctrl+A) + Ctrl+V (or Ctrl+Shift+V for terminals).
     let snapshot = clipboard::capture_snapshot().map_err(|e| e.to_string())?;
     let written_seq = clipboard::write_unicode_text(text).map_err(|e| e.to_string())?;
 
     ensure_foreground(hwnd);
-    send_ctrl_combo(b'A');
-    thread::sleep(Duration::from_millis(45));
-    send_ctrl_combo(b'V');
+    if scope == ReadScope::FullInput && !is_term {
+        send_ctrl_combo(b'A');
+        thread::sleep(Duration::from_millis(45));
+    }
+    if is_term {
+        send_ctrl_shift_combo(b'V');
+    } else {
+        send_ctrl_combo(b'V');
+    }
 
+    // Wait 400ms before restoring so busy Electron/Chromium tabs finish pasting.
     thread::spawn(move || {
-        thread::sleep(Duration::from_millis(180));
+        thread::sleep(Duration::from_millis(400));
         if let Err(e) = clipboard::restore_snapshot_if_unchanged(&snapshot, written_seq) {
             debug!("clipboard restore after write skipped/failed: {e}");
         }
@@ -754,7 +944,6 @@ fn ensure_foreground(hwnd: HWND) {
     if hwnd.is_invalid() {
         return;
     }
-    // SAFETY: Standard Win32 foreground switch with brief settle wait.
     unsafe {
         let current = GetForegroundWindow();
         if current != hwnd {
@@ -765,14 +954,18 @@ fn ensure_foreground(hwnd: HWND) {
                 let _ = windows::Win32::System::Threading::AttachThreadInput(cur_tid, fg_tid, true);
             }
             if target_tid != 0 && target_tid != cur_tid && target_tid != fg_tid {
-                let _ = windows::Win32::System::Threading::AttachThreadInput(cur_tid, target_tid, true);
+                let _ =
+                    windows::Win32::System::Threading::AttachThreadInput(cur_tid, target_tid, true);
             }
             let _ = SetForegroundWindow(hwnd);
             if fg_tid != 0 && fg_tid != cur_tid {
-                let _ = windows::Win32::System::Threading::AttachThreadInput(cur_tid, fg_tid, false);
+                let _ =
+                    windows::Win32::System::Threading::AttachThreadInput(cur_tid, fg_tid, false);
             }
             if target_tid != 0 && target_tid != cur_tid && target_tid != fg_tid {
-                let _ = windows::Win32::System::Threading::AttachThreadInput(cur_tid, target_tid, false);
+                let _ = windows::Win32::System::Threading::AttachThreadInput(
+                    cur_tid, target_tid, false,
+                );
             }
         }
     }
@@ -808,7 +1001,6 @@ fn send_ctrl_combo(vk: u8) {
         key_input(VIRTUAL_KEY(u16::from(vk)), true),
     ];
     let ctrl_up = [key_input(VK_CONTROL, true)];
-    // SAFETY: Valid keyboard `INPUT` structs with small inter-key gaps for Chromium/Electron routers.
     unsafe {
         let _ = SendInput(&ctrl_down, size_of::<INPUT>() as i32);
     }
@@ -822,8 +1014,27 @@ fn send_ctrl_combo(vk: u8) {
     }
 }
 
+fn send_ctrl_shift_combo(vk: u8) {
+    let mods_down = [key_input(VK_CONTROL, false), key_input(VK_SHIFT, false)];
+    let key_pair = [
+        key_input(VIRTUAL_KEY(u16::from(vk)), false),
+        key_input(VIRTUAL_KEY(u16::from(vk)), true),
+    ];
+    let mods_up = [key_input(VK_SHIFT, true), key_input(VK_CONTROL, true)];
+    unsafe {
+        let _ = SendInput(&mods_down, size_of::<INPUT>() as i32);
+    }
+    thread::sleep(Duration::from_millis(8));
+    unsafe {
+        let _ = SendInput(&key_pair, size_of::<INPUT>() as i32);
+    }
+    thread::sleep(Duration::from_millis(8));
+    unsafe {
+        let _ = SendInput(&mods_up, size_of::<INPUT>() as i32);
+    }
+}
+
 fn key_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
-    // SAFETY: Pure Win32 virtual-key to hardware scan-code mapping.
     let scan = unsafe { MapVirtualKeyW(u32::from(vk.0), MAPVK_VK_TO_VSC) } as u16;
     INPUT {
         r#type: INPUT_KEYBOARD,
@@ -831,58 +1042,14 @@ fn key_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
             ki: KEYBDINPUT {
                 wVk: vk,
                 wScan: scan,
-                dwFlags: if key_up { KEYEVENTF_KEYUP } else { Default::default() },
+                dwFlags: if key_up {
+                    KEYEVENTF_KEYUP
+                } else {
+                    Default::default()
+                },
                 time: 0,
                 dwExtraInfo: crate::observer::WANDLET_SYNTHETIC_KEY_TAG,
             },
         },
     }
-}
-
-fn is_chromium_family(proc_name: &str, class_name: &str) -> bool {
-    let p = proc_name.to_ascii_lowercase();
-    let c = class_name.to_ascii_lowercase();
-    c.contains("chrome")
-        || matches!(
-            p.as_str(),
-            "chrome.exe"
-                | "msedge.exe"
-                | "brave.exe"
-                | "antigravity.exe"
-                | "cursor.exe"
-                | "code.exe"
-                | "windsurf.exe"
-                | "codex.exe"
-                | "opencode.exe"
-                | "code - insiders.exe"
-                | "vscodium.exe"
-                | "trae.exe"
-                | "trae cn.exe"
-                | "qoder.exe"
-                | "qoder ide.exe"
-                | "codebuddy.exe"
-                | "codebuddy cn.exe"
-                | "kiro.exe"
-                | "void.exe"
-                | "positron.exe"
-                | "kimi.exe"
-                | "qianwen.exe"
-                | "qwen.exe"
-                | "minimax.exe"
-                | "doubao.exe"
-                | "yuanbao.exe"
-                | "deepseek.exe"
-                | "cherry studio.exe"
-                | "lobechat.exe"
-                | "perplexity.exe"
-                | "discord.exe"
-                | "slack.exe"
-                | "notion.exe"
-                | "obsidian.exe"
-                | "feishu.exe"
-                | "lark.exe"
-                | "dingtalk.exe"
-                | "chatgpt.exe"
-                | "claude.exe"
-        )
 }
